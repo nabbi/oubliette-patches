@@ -1,4 +1,4 @@
-From 856f8bf6bb0a5f94b4fc27a63a75c0f22b84a109 Mon Sep 17 00:00:00 2001
+From 29f4f70130775c49881e79ebaa8b70090a97649f Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Sat, 12 Dec 2026 09:21:37 -0600
 Subject: [PATCH 1/3] feat: relative moves in the ONVIF control, so Track
@@ -13,7 +13,9 @@ turned it off because the module lacked these commands).
 
 Min/Max Pan Range and Min/Max Tilt Range, when set on the control, keep
 relative moves inside that part of the travel, from GetStatus. Toward a
-tilt limit the Up and Down arrows become a move that ends at it.
+tilt limit the Up and Down arrows become a move that ends at it. Min equal
+to Max, the 0 and 0 the shipped ONVIF Camera and Reolink rows hold, is
+not set.
 
 ONVIF fixes the direction of ContinuousMove and of relative translations
 (positive is right/up) but not of positions, and cameras differ: a Tapo
@@ -23,9 +25,9 @@ continuous move: the arrows, or a short nudge before the first relative
 move. A camera without GetStatus gets the spec's direction.
 ---
  db/controls.sql                               |   4 +-
- .../lib/ZoneMinder/Control/ONVIF.pm           | 330 ++++++++++++++++--
- tests/perl/test_onvif_relative_move.pl        | 243 +++++++++++++
- 3 files changed, 551 insertions(+), 26 deletions(-)
+ .../lib/ZoneMinder/Control/ONVIF.pm           | 334 ++++++++++++++++--
+ tests/perl/test_onvif_relative_move.pl        | 259 ++++++++++++++
+ 3 files changed, 571 insertions(+), 26 deletions(-)
  create mode 100644 tests/perl/test_onvif_relative_move.pl
 
 diff --git a/db/controls.sql b/db/controls.sql
@@ -51,10 +53,10 @@ index 2f25e633c..3a2854cf5 100644
  
  --
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
-index 4a11cfc4a..3e2720d0c 100644
+index 4a11cfc4a..31c1d7863 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
-@@ -37,6 +37,12 @@
+@@ -37,6 +37,13 @@
  #                     Full:    https://admin:secret@192.168.1.100:8080/onvif/PTZ
  #   AutoStopTimeout : duration in microseconds (1000000 = 1 s)
  #
@@ -62,12 +64,13 @@ index 4a11cfc4a..3e2720d0c 100644
 +#   Pan/Tilt Step   : relative move size, percent of the position range
 +#   Min/Max Pan Range, Min/Max Tilt Range : keep relative moves and the
 +#                     Up/Down arrows inside that part of the travel, percent
-+#                     (-100 fully left/down); needs GetStatus on the camera
++#                     (-100 fully left/down); needs GetStatus on the camera;
++#                     Min equal to Max (0 and 0 by default) is not set
 +#
  package ZoneMinder::Control::ONVIF;
  
  use 5.006;
-@@ -728,7 +734,7 @@ sub set_config {
+@@ -728,7 +735,7 @@ sub set_config {
  #  PTZ — ContinuousMove / Stop
  # =========================================================================
  
@@ -76,7 +79,7 @@ index 4a11cfc4a..3e2720d0c 100644
    my ($self, $pan_x, $pan_y, $zoom_x) = @_;
  
    my $velocity = '';
-@@ -751,8 +757,62 @@ sub _continuous_move {
+@@ -751,8 +758,62 @@ sub _continuous_move {
  
    $self->sendCmd($$self{onvif_path}, $body,
      'http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove');
@@ -139,7 +142,7 @@ index 4a11cfc4a..3e2720d0c 100644
    $self->_auto_stop($is_zoom);
  }
  
-@@ -764,17 +824,9 @@ sub _auto_stop {
+@@ -764,17 +825,9 @@ sub _auto_stop {
    Debug("Auto stop after ${timeout} us");
    usleep($timeout);
  
@@ -160,7 +163,7 @@ index 4a11cfc4a..3e2720d0c 100644
  }
  
  # --- Directional continuous moves ----------------------------------------
-@@ -798,18 +850,8 @@ sub zoomConWide { Debug('Zoom Wide'); $_[0]->_continuous_move(undef, undef, -0.4
+@@ -798,18 +851,8 @@ sub zoomConWide { Debug('Zoom Wide'); $_[0]->_continuous_move(undef, undef, -0.4
  sub moveStop {
    my $self = shift;
    Debug('Move Stop');
@@ -181,7 +184,7 @@ index 4a11cfc4a..3e2720d0c 100644
  }
  
  sub zoomStop {
-@@ -882,6 +924,246 @@ sub moveRel {
+@@ -882,6 +925,249 @@ sub moveRel {
      'http://www.onvif.org/ver20/ptz/wsdl/RelativeMove');
  }
  
@@ -314,12 +317,15 @@ index 4a11cfc4a..3e2720d0c 100644
 +
 +# Min/Max <axis> Range as (min, max) in -1..1, each undef when not set.  A Min
 +# above the Max is a mistake, so neither is used (and a warning logged once).
++# Min equal to Max is no range: the shipped ONVIF Camera and Reolink rows
++# hold 0 and 0 there.
 +sub _ranges {
 +  my ($self, $axis) = @_;
 +  my ($min, $max) = map {
 +    my $v = $self->{$_.$axis.'Range'};
 +    (defined($v) and $v =~ /^\s*-?\d+(?:\.\d+)?\s*$/) ? $v/100 : undef;
 +  } qw(Min Max);
++  return (undef, undef) if defined($min) and defined($max) and $min == $max;
 +  if (defined($min) and defined($max) and $min > $max) {
 +    Warning("Min $axis Range is above Max $axis Range, so neither is used") if !$$self{range_warned}{$axis}++;
 +    return (undef, undef);
@@ -430,10 +436,10 @@ index 4a11cfc4a..3e2720d0c 100644
  # =========================================================================
 diff --git a/tests/perl/test_onvif_relative_move.pl b/tests/perl/test_onvif_relative_move.pl
 new file mode 100644
-index 000000000..724a152a6
+index 000000000..2d6364b85
 --- /dev/null
 +++ b/tests/perl/test_onvif_relative_move.pl
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,259 @@
 +#!/usr/bin/perl
 +#
 +# ZoneMinder::Control::ONVIF relative moves by direction.
@@ -665,6 +671,22 @@ index 000000000..724a152a6
 +check('Min above Max: neither is used', at(), '0.0000,-0.1000');
 +check('Min above Max: a warning', scalar(@warnings), 1);
 +
++# Min and Max both 0, as the shipped ONVIF Camera and Reolink rows hold them:
++# no range, not a range of nothing.
++for my $kind ([' (spec)', [1, 1]], [' (upside-down tilt)', [1, -1]]) {
++  my ($label, $sense) = @$kind;
++  my %zero = (sense => {Pan => $sense->[0], Tilt => $sense->[1]},
++    MinPanRange => 0, MaxPanRange => 0, MinTiltRange => 0, MaxTiltRange => 0);
++  camera(sense => $sense, pos => [0.5, 0.5]);
++  control(%zero)->moveRelUpRight({panstep => 10, tiltstep => 10});
++  check("ranges of 0 and 0 do not hold back a move$label", at(), '0.6000,0.6000');
++  @warnings = ();
++  camera(sense => $sense, pos => [0, 0.3]);
++  control(%zero)->moveConDown();
++  check("ranges of 0 and 0: the Down arrow is a continuous move$label", ops(), 'ContinuousMove');
++  check("ranges of 0 and 0: no warning$label", scalar(@warnings), 0);
++}
++
 +# The direction is not known yet: the arrow moves as usual and teaches it.
 +camera(sense => [1, -1], pos => [0, 0.3]);
 +$c = control(MinTiltRange => -20);
@@ -681,7 +703,7 @@ index 000000000..724a152a6
 2.56.1
 
 
-From b48013dac1e7c9e6d470b8edaa9dca423b943421 Mon Sep 17 00:00:00 2001
+From c2a75241fba18d3c5324e1161e6bcadce06cbed3 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Sat, 12 Dec 2026 09:21:37 -0600
 Subject: [PATCH 2/3] feat: ONVIF control pauses motion detection during manual
@@ -701,10 +723,10 @@ that zmtrack.pl paused itself is left alone.
  create mode 100644 tests/perl/test_onvif_manual_hold.pl
 
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
-index 3e2720d0c..8519e6cf4 100644
+index 31c1d7863..26cd5030f 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
-@@ -57,6 +57,8 @@ our @ISA = qw(ZoneMinder::Control);
+@@ -58,6 +58,8 @@ our @ISA = qw(ZoneMinder::Control);
  use ZoneMinder::Logger qw(:all);
  
  use Time::HiRes qw( usleep );
@@ -713,7 +735,7 @@ index 3e2720d0c..8519e6cf4 100644
  use LWP::UserAgent;
  use MIME::Base64;
  use Digest::SHA;
-@@ -370,6 +372,7 @@ sub sendCmd {
+@@ -371,6 +373,7 @@ sub sendCmd {
  
    my $url = $$self{BaseURL} . $endpoint;
    $self->printMsg($url, 'Tx');
@@ -721,7 +743,7 @@ index 3e2720d0c..8519e6cf4 100644
  
    my $req = HTTP::Request->new(POST => $url);
    $req->header('content-type'     => 'application/soap+xml; charset=utf-8; action="' . $action . '"');
-@@ -779,6 +782,7 @@ sub _continuous_move {
+@@ -780,6 +783,7 @@ sub _continuous_move {
    my $is_zoom = (defined $zoom_x && !defined $pan_x);
  
    if (!$is_zoom) {
@@ -729,7 +751,7 @@ index 3e2720d0c..8519e6cf4 100644
      # A continuous move cannot be told where to stop, so toward a Min/Max Tilt
      # Range that is set, Up and Down become a relative move that ends at the
      # limit (a Stop still ends it early) and the diagonals only pan.  Until
-@@ -827,6 +831,7 @@ sub _auto_stop {
+@@ -828,6 +832,7 @@ sub _auto_stop {
    $self->_send_stop(!$is_zoom, $is_zoom);
    return if $is_zoom;
    $self->_senseFinish();
@@ -737,7 +759,7 @@ index 3e2720d0c..8519e6cf4 100644
  }
  
  # --- Directional continuous moves ----------------------------------------
-@@ -852,6 +857,7 @@ sub moveStop {
+@@ -853,6 +858,7 @@ sub moveStop {
    Debug('Move Stop');
    $self->_send_stop(1, 1);
    $self->_senseFinish();
@@ -745,7 +767,7 @@ index 3e2720d0c..8519e6cf4 100644
  }
  
  sub zoomStop {
-@@ -1164,6 +1170,125 @@ sub moveRelUpRight   { Debug('Move Rel Up-Right');   $_[0]->_relMove($_[1],  1,
+@@ -1168,6 +1174,125 @@ sub moveRelUpRight   { Debug('Move Rel Up-Right');   $_[0]->_relMove($_[1],  1,
  sub moveRelDownLeft  { Debug('Move Rel Down-Left');  $_[0]->_relMove($_[1], -1, -1) }
  sub moveRelDownRight { Debug('Move Rel Down-Right'); $_[0]->_relMove($_[1],  1, -1) }
  
@@ -871,7 +893,7 @@ index 3e2720d0c..8519e6cf4 100644
  # =========================================================================
  #  Presets
  # =========================================================================
-@@ -1191,6 +1316,7 @@ sub presetGoto {
+@@ -1195,6 +1320,7 @@ sub presetGoto {
    my $params = shift;
    my $preset = $self->getParam($params, 'preset');
    Debug("Goto Preset $preset");
@@ -879,7 +901,7 @@ index 3e2720d0c..8519e6cf4 100644
  
    my $body = '
  <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-@@ -1202,11 +1328,13 @@ sub presetGoto {
+@@ -1206,11 +1332,13 @@ sub presetGoto {
  
    $self->sendCmd($$self{onvif_path}, $body,
      'http://www.onvif.org/ver20/ptz/wsdl/GotoPreset');
@@ -893,7 +915,7 @@ index 3e2720d0c..8519e6cf4 100644
  
    my $body = '
  <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-@@ -1217,6 +1345,7 @@ sub presetHome {
+@@ -1221,6 +1349,7 @@ sub presetHome {
  
    $self->sendCmd($$self{onvif_path}, $body,
      'http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition');
@@ -1136,7 +1158,7 @@ index 000000000..1c471c9a8
 2.56.1
 
 
-From cfe80de0b4ddd0459bf82f529d384fc2c23c5225 Mon Sep 17 00:00:00 2001
+From 3f25f5dff3075dcf27d9551b06109f947fd50dca Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Sat, 12 Dec 2026 09:21:37 -0600
 Subject: [PATCH 3/3] refactor: retire the TapoC520WS_ONVIF control in favour
