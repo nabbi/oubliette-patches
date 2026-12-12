@@ -22,7 +22,11 @@ UPDATE Controls SET Protocol = 'ONVIF' WHERE Protocol = 'TapoC520WS_ONVIF';
 UPDATE Controls SET CanMoveRel = 1 WHERE Protocol = 'ONVIF' AND Name IN ('ONVIF Camera', 'ONVIF');
 ```
 
-then restart the monitor's control (zmcontrol reads the Control Type at start).
+For Track Motion, untick Can Move Mapped on the Control Type (Control tab,
+Control Type Edit, Move tab) and set Min/Max Pan and Tilt Step: with Mapped
+on, zmtrack.pl sends `moveMap`, an absolute position across the whole travel,
+not a centring move. Then restart the monitor's control and zmtrack
+(both read the Control Type at start).
 
 Applies (git apply --check) to `abed97c6b` (1.39.60_pre20261212), `ea1144c53`
 (1.39.60_pre20261209) and master `8711eff46`. It does not apply to 1.38
