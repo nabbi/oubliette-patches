@@ -1,0 +1,2197 @@
+From 856f8bf6bb0a5f94b4fc27a63a75c0f22b84a109 Mon Sep 17 00:00:00 2001
+From: Nic Boet <nic@boet.cc>
+Date: Sat, 12 Dec 2026 09:21:37 -0600
+Subject: [PATCH 1/3] feat: relative moves in the ONVIF control, so Track
+ Motion works refs #9092
+
+zmtrack.pl on a control without Can Move Map sends moveRel<Dir> with
+--panstep/--tiltstep, which ONVIF.pm did not have, so the camera never
+followed motion. The eight directions now send a RelativeMove; steps are
+percent of the travel (default 10, 0 leaves that axis still). The ONVIF
+Camera and ONVIF rows advertise Can Move Relative again (1.39.60 had
+turned it off because the module lacked these commands).
+
+Min/Max Pan Range and Min/Max Tilt Range, when set on the control, keep
+relative moves inside that part of the travel, from GetStatus. Toward a
+tilt limit the Up and Down arrows become a move that ends at it.
+
+ONVIF fixes the direction of ContinuousMove and of relative translations
+(positive is right/up) but not of positions, and cameras differ: a Tapo
+C520WS reports tilt 1 fully down and tilts up on a negative RelativeMove.
+Rather than a setting per camera, the module learns each axis from a
+continuous move: the arrows, or a short nudge before the first relative
+move. A camera without GetStatus gets the spec's direction.
+---
+ db/controls.sql                               |   4 +-
+ .../lib/ZoneMinder/Control/ONVIF.pm           | 330 ++++++++++++++++--
+ tests/perl/test_onvif_relative_move.pl        | 243 +++++++++++++
+ 3 files changed, 551 insertions(+), 26 deletions(-)
+ create mode 100644 tests/perl/test_onvif_relative_move.pl
+
+diff --git a/db/controls.sql b/db/controls.sql
+index 2f25e633c..3a2854cf5 100644
+--- a/db/controls.sql
++++ b/db/controls.sql
+@@ -26,7 +26,7 @@ INSERT INTO `Controls` VALUES (NULL,'Loftek Sentinel','LoftekSentinel',0,0,1,0,1
+ INSERT INTO `Controls` VALUES (NULL,'Toshiba IK-WB11A','Toshiba_IK_WB11A',0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,10,0,1,1,0,1,0,1,0,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,NULL,NULL,0);
+ INSERT INTO `Controls` VALUES (NULL,'WanscamPT','Wanscam',1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,16,0,0,0,0,0,0,0,1,16,1,1,1,1,0,0,0,1,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,NULL,NULL,0);
+ INSERT INTO `Controls` VALUES (NULL,'3S Domo N5071', '3S', 0, 0, 1, 0,1, 0, 1, 1, 0, 0, 9999, 0, 9999, 0, 0, 0, 1, 1, 1, 1, 0, 0, 9999, 20, 9999, 0, 0, 0, 1, 1, 1, 1, 0, 0, 9999, 1, 9999, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,0,0, 1, 64, 1, 0, 1, 1, 0, 0, 0, 0, 1, -180, 180, 40, 100, 1, 40, 100, 0, 0, 1, -180, 180, 40, 100, 1, 40, 100, 0, 0, 0, 0,0,NULL,NULL,0);
+-INSERT INTO `Controls` VALUES (NULL,'ONVIF Camera','ONVIF',0,0,1,1,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,255,16,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,6,1,1,0,0,0,0,0,1,10,1,1,1,1,1,0,0,1,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,NULL,NULL,0);
++INSERT INTO `Controls` VALUES (NULL,'ONVIF Camera','ONVIF',0,0,1,1,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,255,16,16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,6,1,1,0,0,0,0,0,1,10,1,1,1,1,1,0,1,1,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,NULL,NULL,0);
+ INSERT INTO `Controls` VALUES (NULL,'Foscam 9831W','FI9831W',0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,16,1,1,1,1,0,0,0,1,1,0,360,0,360,1,0,4,0,0,1,0,90,0,90,0,0,0,0,0,0,0,0,NULL,NULL,0);
+ INSERT INTO `Controls` VALUES (NULL,'Foscam FI8918W','FI8918W',0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,8,0,1,1,1,0,0,0,1,1,0,360,0,360,1,0,4,0,0,1,0,90,0,90,1,0,4,0,0,0,0,0,NULL,NULL,0);
+ INSERT INTO `Controls` VALUES (NULL,'SunEyes SP-P1802SWPTZ','SPP1802SWPTZ',0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,8,0,1,1,0,0,0,0,1,1,0,0,0,0,1,0,64,0,0,1,0,0,0,0,1,0,64,0,0,0,0,0,NULL,NULL,0);
+@@ -56,7 +56,7 @@ INSERT INTO `Controls` (`Name`,`Protocol`,`CanReset`,`CanReboot`,`CanZoom`,`CanZ
+ INSERT INTO `Controls` (`Name`,`Protocol`,`CanReset`,`CanReboot`,`CanIndicatorLight`) VALUES ('Amcrest ASH42-B RPC','Dahua_RPC',1,1,1);
+ INSERT INTO `Controls` (`Name`,`Protocol`,`CanReset`,`CanReboot`,`CanLight`) VALUES ('LTS CMIP1342WE-28MDA','HikVision',0,1,1);
+ INSERT INTO `Controls` (`Name`,`Protocol`,`CanReset`,`CanReboot`,`CanLight`) VALUES ('LTS CMIP3CD42WI-28AISP','HikVision',0,1,1);
+-INSERT INTO `Controls` VALUES (NULL,'ONVIF','ONVIF',0,0,1,1,1,0,0,0,1,NULL,NULL,NULL,NULL,0,NULL,NULL,0,0,0,0,0,NULL,NULL,NULL,NULL,0,NULL,NULL,1,0,1,0,0,0,100,1,1,0,NULL,NULL,0,0,0,0,0,NULL,NULL,NULL,NULL,0,NULL,NULL,1,0,1,0,0,0,100,1,1,0,NULL,NULL,0,0,1,20,1,1,1,1,1,0,0,1,1,NULL,NULL,NULL,NULL,0,NULL,NULL,0,NULL,1,NULL,NULL,NULL,NULL,0,NULL,NULL,0,NULL,0,0,0,NULL,NULL,0);
++INSERT INTO `Controls` VALUES (NULL,'ONVIF','ONVIF',0,0,1,1,1,0,0,0,1,NULL,NULL,NULL,NULL,0,NULL,NULL,0,0,0,0,0,NULL,NULL,NULL,NULL,0,NULL,NULL,1,0,1,0,0,0,100,1,1,0,NULL,NULL,0,0,0,0,0,NULL,NULL,NULL,NULL,0,NULL,NULL,1,0,1,0,0,0,100,1,1,0,NULL,NULL,0,0,1,20,1,1,1,1,1,0,1,1,1,NULL,NULL,NULL,NULL,0,NULL,NULL,0,NULL,1,NULL,NULL,NULL,NULL,0,NULL,NULL,0,NULL,0,0,0,NULL,NULL,0);
+ INSERT INTO `Controls` VALUES (NULL,'HiSilicon Hi3510 CGI','HiSilicon_Hi3510_CGI',0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,10,0,1,1,1,0,0,0,1,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,NULL,NULL,0);
+ 
+ --
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+index 4a11cfc4a..3e2720d0c 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+@@ -37,6 +37,12 @@
+ #                     Full:    https://admin:secret@192.168.1.100:8080/onvif/PTZ
+ #   AutoStopTimeout : duration in microseconds (1000000 = 1 s)
+ #
++# Control Type (Controls row), read when zmcontrol starts:
++#   Pan/Tilt Step   : relative move size, percent of the position range
++#   Min/Max Pan Range, Min/Max Tilt Range : keep relative moves and the
++#                     Up/Down arrows inside that part of the travel, percent
++#                     (-100 fully left/down); needs GetStatus on the camera
++#
+ package ZoneMinder::Control::ONVIF;
+ 
+ use 5.006;
+@@ -728,7 +734,7 @@ sub set_config {
+ #  PTZ — ContinuousMove / Stop
+ # =========================================================================
+ 
+-sub _continuous_move {
++sub _send_velocity {
+   my ($self, $pan_x, $pan_y, $zoom_x) = @_;
+ 
+   my $velocity = '';
+@@ -751,8 +757,62 @@ sub _continuous_move {
+ 
+   $self->sendCmd($$self{onvif_path}, $body,
+     'http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove');
++}
+ 
++sub _send_stop {
++  my ($self, $pan_tilt, $zoom) = @_;
++  my $body = '
++<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
++  <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
++    <ProfileToken>' . $$self{profileToken} . '</ProfileToken>
++    <PanTilt>' . ($pan_tilt ? 'true' : 'false') . '</PanTilt>
++    <Zoom>'   . ($zoom ? 'true'  : 'false') . '</Zoom>
++  </Stop>
++</s:Body>';
++
++  $self->sendCmd($$self{onvif_path}, $body,
++    'http://www.onvif.org/ver20/ptz/wsdl/Stop');
++}
++
++sub _continuous_move {
++  my ($self, $pan_x, $pan_y, $zoom_x) = @_;
+   my $is_zoom = (defined $zoom_x && !defined $pan_x);
++
++  if (!$is_zoom) {
++    # A continuous move cannot be told where to stop, so toward a Min/Max Tilt
++    # Range that is set, Up and Down become a relative move that ends at the
++    # limit (a Stop still ends it early) and the diagonals only pan.  Until
++    # the tilt direction is known the arrow moves as usual and teaches it.
++    if ($pan_y) {
++      my ($min, $max) = $self->_ranges('Tilt');
++      my $edge = $pan_y < 0 ? $min : $max;
++      if (defined $edge and $$self{sense}{Tilt}) {
++        my (undef, $py) = $self->_oriented();
++        if (!defined $py) {
++          Warning('Could not read the camera position, so it is not tilted toward the Tilt Range limit');
++          $pan_y = 0;
++        } elsif ($pan_x) {
++          $pan_y = 0;
++        } else {
++          my $room = $edge - $py;
++          if ($pan_y * $room > 0) {
++            $self->_sendRelative(0, $room);
++          } else {
++            Debug('Tilt at its range limit: nothing to move');
++          }
++          $self->_auto_stop(0);
++          return;
++        }
++        if (!$pan_x) {
++          $self->_auto_stop(0);
++          return;
++        }
++      }
++    }
++    $self->_senseStart($pan_x, $pan_y);
++  }
++
++  $self->_send_velocity($pan_x, $pan_y, $zoom_x);
+   $self->_auto_stop($is_zoom);
+ }
+ 
+@@ -764,17 +824,9 @@ sub _auto_stop {
+   Debug("Auto stop after ${timeout} us");
+   usleep($timeout);
+ 
+-  my $body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>' . $$self{profileToken} . '</ProfileToken>
+-    <PanTilt>' . ($is_zoom ? 'false' : 'true') . '</PanTilt>
+-    <Zoom>'   . ($is_zoom ? 'true'  : 'false') . '</Zoom>
+-  </Stop>
+-</s:Body>';
+-
+-  $self->sendCmd($$self{onvif_path}, $body,
+-    'http://www.onvif.org/ver20/ptz/wsdl/Stop');
++  $self->_send_stop(!$is_zoom, $is_zoom);
++  return if $is_zoom;
++  $self->_senseFinish();
+ }
+ 
+ # --- Directional continuous moves ----------------------------------------
+@@ -798,18 +850,8 @@ sub zoomConWide { Debug('Zoom Wide'); $_[0]->_continuous_move(undef, undef, -0.4
+ sub moveStop {
+   my $self = shift;
+   Debug('Move Stop');
+-
+-  my $body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>' . $$self{profileToken} . '</ProfileToken>
+-    <PanTilt>true</PanTilt>
+-    <Zoom>true</Zoom>
+-  </Stop>
+-</s:Body>';
+-
+-  $self->sendCmd($$self{onvif_path}, $body,
+-    'http://www.onvif.org/ver20/ptz/wsdl/Stop');
++  $self->_send_stop(1, 1);
++  $self->_senseFinish();
+ }
+ 
+ sub zoomStop {
+@@ -882,6 +924,246 @@ sub moveRel {
+     'http://www.onvif.org/ver20/ptz/wsdl/RelativeMove');
+ }
+ 
++# =========================================================================
++#  Position and direction
++# =========================================================================
++
++# The camera's pan/tilt position (x, y) from GetStatus as the camera reports
++# it, or () if it cannot be read.
++sub _position {
++  my $self = shift;
++  my $body = '
++<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
++  <GetStatus xmlns="http://www.onvif.org/ver20/ptz/wsdl">
++    <ProfileToken>' . $$self{profileToken} . '</ProfileToken>
++  </GetStatus>
++</s:Body>';
++  my $res = $self->sendCmd($$self{onvif_path}, $body,
++    'http://www.onvif.org/ver20/ptz/wsdl/GetStatus');
++  return () if !ref($res);
++  my ($attrs) = ($res->decoded_content() // '') =~ m{<(?:\w+:)?Position>.*?<(?:\w+:)?PanTilt\b([^>]*)>}s;
++  return () if !defined $attrs;
++  my ($x) = $attrs =~ /\bx="(-?[\d.]+(?:[eE][-+]?\d+)?)"/;
++  my ($y) = $attrs =~ /\by="(-?[\d.]+(?:[eE][-+]?\d+)?)"/;
++  return () if !defined($x) or !defined($y);
++  return ($x, $y);
++}
++
++# Which way the camera counts its position, per axis.  ONVIF fixes the
++# direction of ContinuousMove (positive is right/up) and of the generic
++# translation space, but not of the generic position space, and cameras
++# differ: a Tapo C520WS (hardware 2.0, firmware 1.2.3 Build 251114, EFlip and
++# Reverse off) reports tilt 1 fully down and tilts up on a negative
++# RelativeMove, while its ContinuousMove follows the spec.  So the direction is
++# taken from the arrows: the first continuous move of an axis that changes the
++# reported position tells whether the position grows the same way (1) or the
++# other way (-1).  Relative moves and range limits use it from then on; the
++# spec says a generic translation is a difference of two generic positions, so
++# both run the same way.  Until it is known, a relative move first nudges the
++# camera with a short continuous move to find out.  A camera without
++# GetStatus is taken at the spec's word.  The camera's own Reverse and E-Flip
++# turn every space round together, so they need nothing here.
++use constant SENSE_NUDGE => 250000;     # microseconds of the finding nudge
++use constant SENSE_POLL => 200000;      # microseconds between position reads
++use constant SENSE_POLL_MAX => 5;       # reads after a stop before giving up
++
++my @AXES = ('Pan', 'Tilt');
++
++# Starts watching a continuous move at velocity ($vx, $vy) for an axis whose
++# direction is not known yet.
++sub _senseStart {
++  my ($self, $vx, $vy) = @_;
++  my @v = ($vx // 0, $vy // 0);
++  return if $$self{sense_sample} or $$self{no_position};
++  return if !grep { $v[$_] and !$$self{sense}{$AXES[$_]} } 0 .. 1;
++  my @from = $self->_position();
++  if (!@from) {
++    $$self{no_position} = 1;
++    Debug('No position from GetStatus; relative moves follow the ONVIF spec');
++    return;
++  }
++  $$self{sense_sample} = { from => \@from, v => \@v };
++}
++
++# After the stop: learns the direction of each watched axis that moved.
++sub _senseFinish {
++  my $self = shift;
++  my $sample = delete $$self{sense_sample} or return;
++  my @todo = grep { $sample->{v}[$_] and !$$self{sense}{$AXES[$_]} } 0 .. 1;
++  for (my $read = 0; @todo and $read < SENSE_POLL_MAX; $read++) {
++    usleep(SENSE_POLL) if $read;
++    my @now = $self->_position();
++    last if !@now;
++    @todo = grep {
++      my $moved = $now[$_] - $sample->{from}[$_];
++      # Across the end of an endless pan the position jumps the other way.
++      if ($moved and abs($moved) < 1) {
++        my $sense = (($moved > 0) == ($sample->{v}[$_] > 0)) ? 1 : -1;
++        $$self{sense}{$AXES[$_]} = $sense;
++        if ($sense < 0) {
++          Info("The camera counts its $AXES[$_] position the other way round from its"
++            .' continuous moves; relative moves and ranges are turned round to match');
++        } else {
++          Debug("$AXES[$_] position runs the same way as continuous moves");
++        }
++        0;
++      } else {
++        1;
++      }
++    } @todo;
++  }
++}
++
++# Learns the direction of the axes in ($vx, $vy) that are still unknown with a
++# short continuous move that way.  Returns false if the position cannot be read.
++sub _senseNudge {
++  my ($self, $vx, $vy) = @_;
++  $self->_senseStart($vx, $vy);
++  return 0 if !$$self{sense_sample};
++  Debug('Nudging the camera to learn which way it counts its position');
++  $self->_send_velocity($vx, $vy, undef);
++  usleep(SENSE_NUDGE);
++  $self->_send_stop(1, 0);
++  $self->_senseFinish();
++  return 1;
++}
++
++# =========================================================================
++#  Relative moves by direction
++# =========================================================================
++
++# moveRel<Dir>, sent by the Watch view on a control with Can Move Relative and
++# by zmtrack.pl (Track Motion) on one without Can Move Map.  The pan and tilt
++# steps are percent of the position range (-100 to 100), so a step of 10 moves
++# a twentieth of the way across.  Without a step the camera moves by 10; a
++# step of 0 leaves that axis where it is.  The speed options are not sent.
++#
++# Min/Max Pan Range and Min/Max Tilt Range, when set on the control, keep
++# relative moves and the Up/Down arrows inside that part of the travel, in the
++# same percent with -100 fully left/down.  They are read when zmcontrol starts.
++use constant REL_DEFAULT_STEP => 10;
++
++sub _relStep {
++  my ($self, $params, $name) = @_;
++  my $step = $self->getParam($params, $name, REL_DEFAULT_STEP);
++  $step = REL_DEFAULT_STEP if !defined($step) or $step !~ /^\d+(?:\.\d+)?$/;
++  $step = 100 if $step > 100;
++  return $step / 100;
++}
++
++# Min/Max <axis> Range as (min, max) in -1..1, each undef when not set.  A Min
++# above the Max is a mistake, so neither is used (and a warning logged once).
++sub _ranges {
++  my ($self, $axis) = @_;
++  my ($min, $max) = map {
++    my $v = $self->{$_.$axis.'Range'};
++    (defined($v) and $v =~ /^\s*-?\d+(?:\.\d+)?\s*$/) ? $v/100 : undef;
++  } qw(Min Max);
++  if (defined($min) and defined($max) and $min > $max) {
++    Warning("Min $axis Range is above Max $axis Range, so neither is used") if !$$self{range_warned}{$axis}++;
++    return (undef, undef);
++  }
++  return ($min, $max);
++}
++
++# The limits of one axis as (min, max) in -1..1, or () when neither is set.
++sub _relLimits {
++  my ($self, $axis) = @_;
++  my ($min, $max) = $self->_ranges($axis);
++  return () if !defined($min) and !defined($max);
++  return ($min // -1, $max // 1);
++}
++
++# The position with right and up positive, axes of unknown direction undef;
++# () if it cannot be read.
++sub _oriented {
++  my $self = shift;
++  my @raw = $self->_position();
++  return () if !@raw;
++  return map { $$self{sense}{$AXES[$_]} ? $raw[$_] * $$self{sense}{$AXES[$_]} : undef } 0 .. 1;
++}
++
++# Cuts a move of $delta from $pos short at the limits; never moves further out.
++sub _relClamp {
++  my ($pos, $delta, $min, $max) = @_;
++  my $target = $pos + $delta;
++  $target = $max if $delta > 0 and $target > $max;
++  $target = $min if $delta < 0 and $target < $min;
++  my $clamped = $target - $pos;
++  return 0 if ($delta > 0 and $clamped <= 0) or ($delta < 0 and $clamped >= 0);
++  return $clamped;
++}
++
++sub _relMove {
++  my ($self, $params, $pan, $tilt) = @_;   # -1, 0 or 1: left/down, none, right/up
++  my @d = (
++    $pan  ? $pan  * $self->_relStep($params, 'panstep')  : 0,
++    $tilt ? $tilt * $self->_relStep($params, 'tiltstep') : 0,
++  );
++  my @unknown = grep { $d[$_] and !$$self{sense}{$AXES[$_]} } 0 .. 1;
++  if (@unknown and !$$self{no_position}) {
++    $self->_senseNudge(map { $d[$_] && !$$self{sense}{$AXES[$_]} ? ($d[$_] > 0 ? 0.5 : -0.5) : 0 } 0 .. 1);
++    for (@unknown) {
++      next if $$self{sense}{$AXES[$_]} or $$self{no_position};
++      # Already at the end of its travel that way, or too small a nudge to see.
++      Debug("$AXES[$_] did not move on the nudge; not moved");
++      $d[$_] = 0;
++    }
++  }
++
++  my @limits = map { $d[$_] ? [$self->_relLimits($AXES[$_])] : [] } 0 .. 1;
++  if (grep { @$_ } @limits) {
++    my @pos = $$self{no_position} ? () : $self->_oriented();
++    for (0 .. 1) {
++      next if !@{$limits[$_]};
++      if (!defined $pos[$_]) {
++        Warning("Could not read the camera position, so $AXES[$_] is not moved toward its range limit");
++        $d[$_] = 0;
++      } else {
++        $d[$_] = _relClamp($pos[$_], $d[$_], @{$limits[$_]});
++      }
++    }
++  }
++
++  if (!$d[0] and !$d[1]) {
++    Debug('Relative move: nothing to move');
++    return;
++  }
++  $self->_sendRelative(@d);
++}
++
++# Sends a RelativeMove by ($dx, $dy), right and up positive, in the camera's
++# own direction (see above).
++sub _sendRelative {
++  my ($self, $dx, $dy) = @_;
++  my $x = $dx ? sprintf('%.4f', $dx * ($$self{sense}{Pan} // 1)) : 0;
++  my $y = $dy ? sprintf('%.4f', $dy * ($$self{sense}{Tilt} // 1)) : 0;
++  Debug("RelativeMove by $x, $y");
++
++  # No space attribute: the default, the generic translation space, is -1..1.
++  my $body = '
++<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
++  <RelativeMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
++    <ProfileToken>' . $$self{profileToken} . '</ProfileToken>
++    <Translation>
++      <PanTilt x="' . $x . '" y="' . $y . '" xmlns="http://www.onvif.org/ver10/schema"/>
++    </Translation>
++  </RelativeMove>
++</s:Body>';
++
++  $self->sendCmd($$self{onvif_path}, $body,
++    'http://www.onvif.org/ver20/ptz/wsdl/RelativeMove');
++}
++
++sub moveRelUp        { Debug('Move Rel Up');         $_[0]->_relMove($_[1],  0,  1) }
++sub moveRelDown      { Debug('Move Rel Down');       $_[0]->_relMove($_[1],  0, -1) }
++sub moveRelLeft      { Debug('Move Rel Left');       $_[0]->_relMove($_[1], -1,  0) }
++sub moveRelRight     { Debug('Move Rel Right');      $_[0]->_relMove($_[1],  1,  0) }
++sub moveRelUpLeft    { Debug('Move Rel Up-Left');    $_[0]->_relMove($_[1], -1,  1) }
++sub moveRelUpRight   { Debug('Move Rel Up-Right');   $_[0]->_relMove($_[1],  1,  1) }
++sub moveRelDownLeft  { Debug('Move Rel Down-Left');  $_[0]->_relMove($_[1], -1, -1) }
++sub moveRelDownRight { Debug('Move Rel Down-Right'); $_[0]->_relMove($_[1],  1, -1) }
++
+ # =========================================================================
+ #  Presets
+ # =========================================================================
+diff --git a/tests/perl/test_onvif_relative_move.pl b/tests/perl/test_onvif_relative_move.pl
+new file mode 100644
+index 000000000..724a152a6
+--- /dev/null
++++ b/tests/perl/test_onvif_relative_move.pl
+@@ -0,0 +1,243 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control::ONVIF relative moves by direction.
++#
++# zmtrack.pl (Track Motion) on a control without Can Move Map, and the Watch
++# view on one with Can Move Relative, send moveRelUp, moveRelDownLeft and so
++# on with --panstep/--tiltstep.  The module had none of them, so zmcontrol
++# refused every command and the camera never followed motion.
++#
++# ONVIF fixes which way ContinuousMove goes (positive right/up) but not which
++# way a camera counts its position, and a Tapo C520WS counts tilt upside down
++# (GetStatus y=1 fully down, RelativeMove y<0 tilts up).  The module learns
++# the direction from a continuous move, so the simulated camera here comes in
++# both kinds and the checks are on where it physically ends up.
++#
++# Run as: perl tests/perl/test_onvif_relative_move.pl
++#
++use strict;
++use warnings;
++use FindBin;
++use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
++
++use HTTP::Response;
++use ZoneMinder::Control::ONVIF;
++
++my ($failures, $passes) = (0, 0);
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n  got:  ".($got // '(undef)')."\n  want: ".($want // '(undef)')."\n";
++  }
++}
++
++# The simulated camera.  pos is where it really points, right and up
++# positive; sense is how it counts that in GetStatus and RelativeMove.
++my %cam;
++my @sent;      # actions sent, GetStatus left out
++my @warnings;
++my @infos;
++sub camera {
++  my (%opt) = @_;
++  %cam = (pos => [0, 0], sense => [1, 1], status => 1, vel => [0, 0], %opt);
++  @sent = @warnings = @infos = ();
++}
++sub _clamp { my $v = shift; return $v > 1 ? 1 : $v < -1 ? -1 : $v; }
++sub _drive {
++  my @d = @_;
++  $cam{pos}[$_] = _clamp($cam{pos}[$_] + $d[$_]) for 0 .. 1;
++}
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::ONVIF::sendCmd = sub {
++    my ($self, $path, $body, $action) = @_;
++    my ($op) = $action =~ m{/(\w+)$};
++    if ($op eq 'GetStatus') {
++      return undef if !$cam{status};
++      my ($x, $y) = map { sprintf('%.6f', $cam{pos}[$_] * $cam{sense}[$_]) } 0 .. 1;
++      return HTTP::Response->new(200, 'OK', undef,
++        '<env:Envelope><env:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position>'
++        .'<tt:PanTilt space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace" '
++        ."x=\"$x\" y=\"$y\"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></env:Body></env:Envelope>");
++    }
++    push @sent, [$op, $body];
++    if ($op eq 'ContinuousMove') {
++      my ($x, $y) = $body =~ /<PanTilt x="([^"]*)" y="([^"]*)"/;
++      $cam{vel} = [$x // 0, $y // 0];
++    } elsif ($op eq 'Stop') {
++      # Velocity follows the spec on every camera: it moves a fifth of it.
++      _drive(map { $cam{vel}[$_] / 5 } 0 .. 1);
++      $cam{vel} = [0, 0];
++    } elsif ($op eq 'RelativeMove') {
++      my ($x, $y) = $body =~ /<Translation>\s*<PanTilt x="([^"]*)" y="([^"]*)"/s;
++      _drive($x * $cam{sense}[0], $y * $cam{sense}[1]);
++    }
++    return HTTP::Response->new(200, 'OK', undef, '<ok/>');
++  };
++  *ZoneMinder::Control::ONVIF::usleep = sub ($) {};
++  *ZoneMinder::Control::ONVIF::Warning = sub { push @warnings, $_[0]; };
++  *ZoneMinder::Control::ONVIF::Info = sub { push @infos, $_[0]; };
++}
++
++sub control {
++  return bless {Monitor => {AutoStopTimeout => 0}, profileToken => '000',
++    onvif_path => '/onvif/PTZ', @_}, 'ZoneMinder::Control::ONVIF';
++}
++sub at { return join(',', map { sprintf('%.4f', $_) } @{$cam{pos}}); }
++sub ops { return join(' ', map { $_->[0] } @sent); }
++sub wire {
++  my @rel = grep { $_->[0] eq 'RelativeMove' } @sent;
++  return 'no RelativeMove' if !@rel;
++  my ($x, $y) = $rel[-1][1] =~ /<Translation>\s*<PanTilt x="([^"]*)" y="([^"]*)"/s;
++  return "$x,$y";
++}
++
++# --- learning the direction ----------------------------------------------
++
++camera();
++my $c = control();
++$c->moveRelUp({tiltstep => 10});
++check('spec camera: the first move nudges up, then moves up by the step', ops(), 'ContinuousMove Stop RelativeMove');
++check('spec camera: it ends up higher by the nudge and the step', at(), '0.0000,0.2000');
++check('spec camera: tilt up goes out as a positive y', wire(), '0,0.1000');
++check('spec camera: nothing logged at Info', scalar(@infos), 0);
++@sent = ();
++$c->moveRelUp({tiltstep => 10});
++check('spec camera: the second move sends no nudge', ops(), 'RelativeMove');
++
++# The C520WS: hardware 2.0, firmware 1.2.3 Build 251114.
++camera(sense => [1, -1]);
++$c = control();
++$c->moveRelUp({tiltstep => 10});
++check('upside-down tilt: the camera ends up higher', at(), '0.0000,0.2000');
++check('upside-down tilt: tilt up goes out as a negative y', wire(), '0,-0.1000');
++check('upside-down tilt: logged once at Info', scalar(@infos), 1);
++@sent = ();
++$c->moveRelDown({tiltstep => 10});
++check('upside-down tilt: down after learning moves down, no nudge', ops().' '.at(), 'RelativeMove 0.0000,0.1000');
++
++camera(sense => [1, -1]);
++$c = control();
++$c->moveConDown();
++$c->moveStop();
++@sent = ();
++$c->moveRelDown({tiltstep => 10});
++check('an arrow press teaches the direction: no nudge after it', ops(), 'RelativeMove');
++check('an arrow press teaches the direction: tilt down goes out positive', wire(), '0,0.1000');
++
++camera(sense => [-1, 1]);
++$c = control();
++$c->moveRelRight({panstep => 10});
++check('upside-down pan is learned too', at(), '0.2000,0.0000');
++
++camera(sense => [1, -1], pos => [0, -1]);
++$c = control();
++$c->moveRelDown({tiltstep => 10});
++check('fully down, direction unknown: the nudge does not move it, nor does the step', ops().' '.at(), 'ContinuousMove Stop 0.0000,-1.0000');
++
++camera(sense => [1, -1], status => 0);
++$c = control();
++$c->moveRelUp({tiltstep => 10});
++check('no GetStatus: no nudge, the spec direction', ops().' '.wire(), 'RelativeMove 0,0.1000');
++@sent = ();
++$c->moveRelUp({tiltstep => 10});
++check('no GetStatus: asked once', ops(), 'RelativeMove');
++
++# --- steps ----------------------------------------------------------------
++
++sub rel {
++  my ($command, $params, %control) = @_;
++  my $c = control(sense => {Pan => 1, Tilt => 1}, %control);
++  @sent = ();
++  return "no sub $command" if !$c->can($command);
++  $c->$command($params // {});
++  return ops() eq 'RelativeMove' ? wire() : (ops() || 'nothing sent');
++}
++camera();
++my %steps = (panstep => 25, tiltstep => 5);
++check('moveRelUp',        rel('moveRelUp', \%steps),        '0,0.0500');
++check('moveRelDown',      rel('moveRelDown', \%steps),      '0,-0.0500');
++check('moveRelLeft',      rel('moveRelLeft', \%steps),      '-0.2500,0');
++check('moveRelRight',     rel('moveRelRight', \%steps),     '0.2500,0');
++check('moveRelUpLeft',    rel('moveRelUpLeft', \%steps),    '-0.2500,0.0500');
++check('moveRelUpRight',   rel('moveRelUpRight', \%steps),   '0.2500,0.0500');
++check('moveRelDownLeft',  rel('moveRelDownLeft', \%steps),  '-0.2500,-0.0500');
++check('moveRelDownRight', rel('moveRelDownRight', \%steps), '0.2500,-0.0500');
++check('zmtrack pseudo map options', rel('moveRelRight', {panstep => 9, panspeed => 55}), '0.0900,0');
++check('no step moves 10%', rel('moveRelLeft', {}), '-0.1000,0');
++check('a step of 0 does not move that axis', rel('moveRelUp', {tiltstep => 0}), 'nothing sent');
++check('a diagonal with tilt step 0 only pans', rel('moveRelDownRight', {panstep => 9, tiltstep => 0}), '0.0900,0');
++check('a step over 100 is capped', rel('moveRelRight', {panstep => 400}), '1.0000,0');
++check('a non-numeric step moves 10%', rel('moveRelDown', {tiltstep => '1"/><x'}), '0,-0.1000');
++
++@sent = ();
++control(sense => {Pan => 1, Tilt => 1})->moveRelRight({panstep => 10});
++my $body = $sent[0] ? $sent[0][1] : '';
++check('no zoom in the translation', ($body =~ m{<Translation>} && $body !~ m{<Zoom}) ? 1 : 0, 1);
++check('no position space on a translation', ($body =~ m{<Translation>} && $body !~ m{PositionGenericSpace}) ? 1 : 0, 1);
++
++# --- range limits ---------------------------------------------------------
++
++# Both kinds of camera, direction already known.  -20 = a fifth of the way down.
++for my $kind ([' (spec)', [1, 1]], [' (upside-down tilt)', [1, -1]]) {
++  my ($label, $sense) = @$kind;
++  my %known = (sense => {Pan => $sense->[0], Tilt => $sense->[1]}, MinTiltRange => -20);
++  camera(sense => $sense, pos => [0.5, -0.125]);
++  control(%known)->moveRelDown({tiltstep => 10});
++  check("a tilt down stops at Min Tilt Range$label", at(), '0.5000,-0.2000');
++  @sent = ();
++  control(%known)->moveRelDown({tiltstep => 10});
++  check("at the floor a tilt down does not move$label", ops(), '');
++  control(%known)->moveRelDownLeft({panstep => 10, tiltstep => 10});
++  check("at the floor a diagonal down only pans$label", at(), '0.4000,-0.2000');
++  control(%known)->moveRelUp({tiltstep => 10});
++  check("Min Tilt Range does not hold back a tilt up$label", at(), '0.4000,-0.1000');
++  camera(sense => $sense, pos => [0.5, -0.3]);
++  control(%known)->moveRelUp({tiltstep => 10});
++  check("below the floor a tilt up still moves$label", at(), '0.5000,-0.2000');
++
++  # The arrows: toward a set limit Down becomes a move that ends at it.
++  camera(sense => $sense, pos => [0, 0.3]);
++  control(%known)->moveConDown();
++  check("the Down arrow ends at Min Tilt Range$label", ops().' '.at(), 'RelativeMove 0.0000,-0.2000');
++  camera(sense => $sense, pos => [0, 0.3]);
++  control(%known)->moveConDownLeft();
++  check("a diagonal arrow toward the limit only pans$label", ops().' '.($sent[0][1] =~ /y="([^"]*)"/)[0], 'ContinuousMove 0');
++  camera(sense => $sense, pos => [0, 0.3]);
++  control(%known)->moveConUp();
++  check("the Up arrow is a continuous move$label", ops(), 'ContinuousMove');
++}
++
++camera(pos => [0.9, 0]);
++control(sense => {Pan => 1, Tilt => 1}, MaxPanRange => 95)->moveRelRight({panstep => 20});
++check('a pan stops at Max Pan Range', at(), '0.9500,0.0000');
++camera(pos => [0.5, 0]);
++control(sense => {Pan => 1, Tilt => 1}, MinTiltRange => -20)->moveRelRight({panstep => 20});
++check('a tilt limit does not hold back a pan', at(), '0.7000,0.0000');
++
++camera(status => 0);
++control(sense => {Pan => 1, Tilt => 1}, MinTiltRange => -20)->moveRelDownRight({panstep => 10, tiltstep => 10});
++check('position unreadable: the limited axis does not move', at(), '0.1000,0.0000');
++check('position unreadable: a warning', scalar(@warnings), 1);
++
++camera();
++control(sense => {Pan => 1, Tilt => 1}, MinTiltRange => 20, MaxTiltRange => -20)->moveRelDown({tiltstep => 10});
++check('Min above Max: neither is used', at(), '0.0000,-0.1000');
++check('Min above Max: a warning', scalar(@warnings), 1);
++
++# The direction is not known yet: the arrow moves as usual and teaches it.
++camera(sense => [1, -1], pos => [0, 0.3]);
++$c = control(MinTiltRange => -20);
++$c->moveConDown();
++$c->moveStop();
++check('direction unknown: the Down arrow is a continuous move', ops(), 'ContinuousMove Stop');
++@sent = ();
++$c->moveConDown();
++check('after it the Down arrow ends at Min Tilt Range', ops().' '.at(), 'RelativeMove 0.0000,-0.2000');
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
+-- 
+2.56.1
+
+
+From b48013dac1e7c9e6d470b8edaa9dca423b943421 Mon Sep 17 00:00:00 2001
+From: Nic Boet <nic@boet.cc>
+Date: Sat, 12 Dec 2026 09:21:37 -0600
+Subject: [PATCH 2/3] feat: ONVIF control pauses motion detection during manual
+ moves refs #9092
+
+With Track Motion on, a preset or an arrow move is itself motion, and
+zmtrack.pl chases it. Arrows and presets now pause motion detection until
+the camera has stopped (GetStatus no longer changes, at most 10 s) plus
+one second, unless the monitor has "Do motion detection during PTZ
+motion". The wait runs in a child process, so the control server takes
+the next command straight away; a new hold ends a pending wait. Detection
+that zmtrack.pl paused itself is left alone.
+---
+ .../lib/ZoneMinder/Control/ONVIF.pm           | 129 ++++++++++
+ tests/perl/test_onvif_manual_hold.pl          | 225 ++++++++++++++++++
+ 2 files changed, 354 insertions(+)
+ create mode 100644 tests/perl/test_onvif_manual_hold.pl
+
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+index 3e2720d0c..8519e6cf4 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+@@ -57,6 +57,8 @@ our @ISA = qw(ZoneMinder::Control);
+ use ZoneMinder::Logger qw(:all);
+ 
+ use Time::HiRes qw( usleep );
++use Scalar::Util qw(blessed);
++use POSIX qw(WNOHANG);
+ use LWP::UserAgent;
+ use MIME::Base64;
+ use Digest::SHA;
+@@ -370,6 +372,7 @@ sub sendCmd {
+ 
+   my $url = $$self{BaseURL} . $endpoint;
+   $self->printMsg($url, 'Tx');
++  $self->_holdReap();
+ 
+   my $req = HTTP::Request->new(POST => $url);
+   $req->header('content-type'     => 'application/soap+xml; charset=utf-8; action="' . $action . '"');
+@@ -779,6 +782,7 @@ sub _continuous_move {
+   my $is_zoom = (defined $zoom_x && !defined $pan_x);
+ 
+   if (!$is_zoom) {
++    $self->_holdStart();
+     # A continuous move cannot be told where to stop, so toward a Min/Max Tilt
+     # Range that is set, Up and Down become a relative move that ends at the
+     # limit (a Stop still ends it early) and the diagonals only pan.  Until
+@@ -827,6 +831,7 @@ sub _auto_stop {
+   $self->_send_stop(!$is_zoom, $is_zoom);
+   return if $is_zoom;
+   $self->_senseFinish();
++  $self->_holdEnd();
+ }
+ 
+ # --- Directional continuous moves ----------------------------------------
+@@ -852,6 +857,7 @@ sub moveStop {
+   Debug('Move Stop');
+   $self->_send_stop(1, 1);
+   $self->_senseFinish();
++  $self->_holdEnd();
+ }
+ 
+ sub zoomStop {
+@@ -1164,6 +1170,125 @@ sub moveRelUpRight   { Debug('Move Rel Up-Right');   $_[0]->_relMove($_[1],  1,
+ sub moveRelDownLeft  { Debug('Move Rel Down-Left');  $_[0]->_relMove($_[1], -1, -1) }
+ sub moveRelDownRight { Debug('Move Rel Down-Right'); $_[0]->_relMove($_[1],  1, -1) }
+ 
++# =========================================================================
++#  Manual hold
++# =========================================================================
++
++# time, so waiting in it would hold up the next arrow, preset or Track Motion
++# move.  A new hold ends a wait still pending, so it cannot resume detection
++# in the middle of the next move.  Detection that something else paused (zmtrack.pl
++# around its Return to Home or a preset) is left alone: the hold does not resume
++# what it did not pause.
++use constant MANUAL_HOLD => 1;
++use constant MANUAL_SETTLE_MAX => 10;
++
++sub _holdStart {
++  my $self = shift;
++  my $pending = $self->_holdCancel();
++  my $mon = $self->{Monitor};
++  return if !blessed($mon) or !$mon->can('suspendMotionDetection') or $mon->{ModectDuringPTZ};
++  if (!$self->_detectionPaused) {
++    $mon->suspendMotionDetection();
++  } elsif (!$pending) {
++    Debug('Motion detection is already paused by something else; no hold');
++    return;
++  }
++  $self->{held} = 1;
++}
++
++# Whether the monitor's motion detection is paused, or about to be: zmc acts
++# on a suspend request at its next frame, so a request still pending counts.
++sub _detectionPaused {
++  my $self = shift;
++  my $mon = $self->{Monitor};
++  return 0 if !ZoneMinder::Memory::zmMemVerify($mon);
++  return 1 if (ZoneMinder::Memory::zmMemRead($mon, 'shared_data:action', 1) // 0) & ZoneMinder::Memory::ACTION_SUSPEND();
++  return (ZoneMinder::Memory::zmMemRead($mon, 'shared_data:analysing', 1) // 0) == ZoneMinder::Monitor::ANALYSING_NONE();
++}
++
++sub _holdEnd {
++  my $self = shift;
++  return if !$self->{held};
++  $self->{held} = 0;
++  $self->_inBackground(sub {
++    my @last = $self->_position();
++    for (my $waited = 0; @last and $waited < MANUAL_SETTLE_MAX; $waited += 0.3) {
++      usleep(300000);
++      my @now = $self->_position();
++      last if !@now or ($now[0] == $last[0] and $now[1] == $last[1]);
++      @last = @now;
++    }
++    usleep(MANUAL_HOLD * 1000000);
++    $self->{Monitor}->resumeMotionDetection();
++  });
++}
++
++# Ends the wait of the last hold if it is still running, and returns true then
++# (detection is still paused by that hold).  A wait that already finished is
++# reaped here and not signalled.
++sub _holdCancel {
++  my $self = shift;
++  my $pid = delete $self->{hold_pid} or return 0;
++  return 0 if waitpid($pid, WNOHANG) != 0;
++  kill('TERM', $pid);
++  waitpid($pid, 0);
++  return 1;
++}
++
++# Reaps the wait of the last hold once it has finished, so it does not stay a
++# zombie until the next hold.
++sub _holdReap {
++  my $self = shift;
++  my $pid = $self->{hold_pid} or return;
++  delete $self->{hold_pid} if waitpid($pid, WNOHANG) != 0;
++}
++
++# A flock belongs to the open file, which a child shares, so the child would
++# keep zmcontrol's lock until it exits and a restarted control server would be
++# refused for up to MANUAL_SETTLE_MAX seconds.  The child closes its copy; the
++# lock stays with the server.  Found through /proc, so Linux only: elsewhere the
++# lock is only kept as long as the wait.
++sub _releaseServerLock {
++  opendir(my $dh, '/proc/self/fd') or return;
++  for my $fd (grep { /^\d+$/ } readdir($dh)) {
++    my $target = readlink("/proc/self/fd/$fd") // next;
++    POSIX::close($fd) if $target =~ m{/zmcontrol-\d+\.lock$};
++  }
++  closedir($dh);
++}
++
++# Runs $code in a child process; runs it here if fork fails.
++sub _inBackground {
++  my ($self, $code) = @_;
++  my $pid = fork();
++  if (!defined $pid) {
++    Warning("Could not start a process to wait for the camera to settle ($!), waiting here");
++    $code->();
++    return;
++  }
++  if (!$pid) {
++    # zmcontrol's TERM handler only sets a flag; the child must die on TERM.
++    $SIG{TERM} = $SIG{INT} = 'DEFAULT';
++    _releaseServerLock();
++    # The database connection is the parent's: a log line written over it from
++    # here would garble the parent's next query.  Leave it to the parent; the
++    # logger opens a connection of its own if it needs one.
++    {
++      no warnings 'once';
++      if ($ZoneMinder::Database::dbh) {
++        $ZoneMinder::Database::dbh->{InactiveDestroy} = 1;
++        $ZoneMinder::Database::dbh = undef;
++      }
++    }
++    eval { $code->(); };
++    Error("Waiting for the camera to settle failed: $@") if $@;
++    eval { $ZoneMinder::Database::dbh->disconnect() if $ZoneMinder::Database::dbh; };
++    # Skip destructors: the sockets belong to the parent.
++    POSIX::_exit(0);
++  }
++  $self->{hold_pid} = $pid;
++}
++
+ # =========================================================================
+ #  Presets
+ # =========================================================================
+@@ -1191,6 +1316,7 @@ sub presetGoto {
+   my $params = shift;
+   my $preset = $self->getParam($params, 'preset');
+   Debug("Goto Preset $preset");
++  $self->_holdStart();
+ 
+   my $body = '
+ <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+@@ -1202,11 +1328,13 @@ sub presetGoto {
+ 
+   $self->sendCmd($$self{onvif_path}, $body,
+     'http://www.onvif.org/ver20/ptz/wsdl/GotoPreset');
++  $self->_holdEnd();
+ }
+ 
+ sub presetHome {
+   my $self = shift;
+   Debug('Goto Home Position');
++  $self->_holdStart();
+ 
+   my $body = '
+ <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+@@ -1217,6 +1345,7 @@ sub presetHome {
+ 
+   $self->sendCmd($$self{onvif_path}, $body,
+     'http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition');
++  $self->_holdEnd();
+ }
+ 
+ # =========================================================================
+diff --git a/tests/perl/test_onvif_manual_hold.pl b/tests/perl/test_onvif_manual_hold.pl
+new file mode 100644
+index 000000000..1c471c9a8
+--- /dev/null
++++ b/tests/perl/test_onvif_manual_hold.pl
+@@ -0,0 +1,225 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control::ONVIF manual hold.
++#
++# Presets and the arrow buttons pause motion detection while the camera moves
++# (unless the monitor has ModectDuringPTZ), so Track Motion does not chase the
++# move.  Detection resumes once the position stops changing, plus one second.
++# That wait runs in a child process, so the control server takes the next
++# command straight away; a new hold ends a pending wait.  Relative moves
++# (Track Motion's own) are left to zmtrack.pl, and so is detection that
++# zmtrack.pl paused itself (around its Return to Home).
++#
++# Run as: perl tests/perl/test_onvif_manual_hold.pl
++#
++use strict;
++use warnings;
++use FindBin;
++use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
++
++BEGIN {
++  if (!eval { require DateTime; 1 }) {
++    $INC{'DateTime.pm'} = 1;
++  }
++}
++
++use HTTP::Response;
++use ZoneMinder::Control::ONVIF;
++
++my ($failures, $passes) = (0, 0);
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n  got:  ".($got // '(undef)')."\n  want: ".($want // '(undef)')."\n";
++  }
++}
++
++# What happened, in order: suspend, resume, and the ONVIF actions sent.
++my @events;
++my @positions;  # GetStatus answers, one per call; the last one repeats
++my $slept = 0;
++my $real_sleep = 0;  # the background cases sleep for real
++my $resume_log = "/tmp/test_onvif_hold.$$.log";  # what a child process resumed
++my $paused_file = "/tmp/test_onvif_paused.$$";    # detection paused (shared memory stand-in)
++END { unlink $resume_log, $paused_file if $resume_log; }
++sub set_paused { open(my $fh, '>', $paused_file) or die "$paused_file: $!"; print $fh $_[0]; close $fh; }
++{
++  package Test::Monitor;
++  sub suspendMotionDetection { push @events, 'suspend'; main::set_paused(1); }
++  sub resumeMotionDetection {
++    push @events, 'resume';
++    main::set_paused(0);
++    if (open(my $fh, '>>', $resume_log)) { print $fh "resume\n"; close $fh; }
++  }
++}
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::ONVIF::sendCmd = sub {
++    my ($self, $path, $body, $soap_action) = @_;
++    my ($action) = $soap_action =~ m{/(\w+)$};
++    if ($action eq 'GetStatus') {
++      my $p = @positions > 1 ? shift @positions : $positions[0];
++      return undef if !$p;
++      return HTTP::Response->new(200, 'OK', undef,
++        '<tt:Position><tt:PanTilt x="'.$p->[0].'" y="'.$p->[1].'"/></tt:Position>');
++    }
++    push @events, $action;
++    return HTTP::Response->new(200, 'OK', undef, '<ok/>');
++  };
++  *ZoneMinder::Control::ONVIF::_detectionPaused = sub {
++    open(my $fh, '<', $paused_file) or return 0;
++    my $v = <$fh>;
++    return $v ? 1 : 0;
++  };
++  *ZoneMinder::Control::ONVIF::usleep = sub ($) {
++    $slept += $_[0];
++    Time::HiRes::usleep($_[0]) if $real_sleep;
++  };
++}
++use Time::HiRes ();
++use POSIX qw(WNOHANG);
++use Fcntl ();
++
++# The cases below check the order of events in one process: run the
++# background wait inline.
++my $background = \&ZoneMinder::Control::ONVIF::_inBackground;
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::ONVIF::_inBackground = sub { my ($self, $code) = @_; $code->(); };
++}
++
++# Which way the camera counts its position is known, as after the first move.
++my %known = (profileToken => '000', onvif_path => '/onvif/PTZ', sense => {Pan => 1, Tilt => 1});
++
++sub run {
++  my ($command, $params, %monitor) = @_;
++  @events = ();
++  $slept = 0;
++  set_paused($monitor{paused} // 0);
++  my $c = bless {Monitor => bless({AutoStopTimeout => 0, %monitor}, 'Test::Monitor'), %known},
++    'ZoneMinder::Control::ONVIF';
++  $c->$command($params // {});
++  return join(' ', @events);
++}
++
++@positions = ([0.5, 0]);
++check('presetGoto holds detection around the move',
++  run('presetGoto', {preset => 2}), 'suspend GotoPreset resume');
++check('presetGoto resumes after about one second once still', $slept >= 1000000 && $slept < 2000000 ? 1 : 0, 1);
++check('presetHome holds detection around the move',
++  run('presetHome'), 'suspend GotoHomePosition resume');
++
++@positions = ([0.1, 0], [0.3, 0], [0.5, 0], [0.5, 0]);
++run('presetGoto', {preset => 1});
++check('waits while the position still changes, then one second', $slept, 3 * 300000 + 1000000);
++
++@positions = (undef);
++check('position unreadable: still resumes', run('presetGoto', {preset => 1}), 'suspend GotoPreset resume');
++
++@positions = ([0.5, 0]);
++check('ModectDuringPTZ: no hold',
++  run('presetGoto', {preset => 2}, ModectDuringPTZ => 1), 'GotoPreset');
++check('an arrow with Auto Stop Timeout holds until the stop',
++  run('moveConRight', {}, AutoStopTimeout => 500000), 'suspend ContinuousMove Stop resume');
++check('an arrow without Auto Stop Timeout keeps holding',
++  run('moveConLeft'), 'suspend ContinuousMove');
++check('Track Motion relative moves are not held',
++  run('moveRelRight', {panstep => 10}), 'RelativeMove');
++check('detection paused by something else (zmtrack.pl Return): no hold, no resume',
++  run('presetHome', {}, paused => 1), 'GotoHomePosition');
++
++set_paused(0);
++my $c = bless {Monitor => bless({AutoStopTimeout => 0}, 'Test::Monitor'), %known}, 'ZoneMinder::Control::ONVIF';
++@events = ();
++$c->moveConUp({});
++$c->moveStop({});
++check('the release (moveStop) ends the hold', join(' ', @events), 'suspend ContinuousMove Stop resume');
++@events = ();
++$c->moveStop({});
++check('a second moveStop does not resume again', join(' ', @events), 'Stop');
++
++my $plain = bless {Monitor => {AutoStopTimeout => 0}, %known}, 'ZoneMinder::Control::ONVIF';
++@events = ();
++$plain->presetGoto({preset => 1});
++check('no monitor object (zmcontrol direct mode): no hold', join(' ', @events), 'GotoPreset');
++
++# The real background wait.
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::ONVIF::_inBackground = $background;
++}
++sub resumed { open(my $fh, '<', $resume_log) or return 0; my @l = <$fh>; return scalar(@l); }
++$real_sleep = 1;
++@positions = ([0.5, 0]);
++unlink $resume_log;
++set_paused(0);
++$c = bless {Monitor => bless({AutoStopTimeout => 0}, 'Test::Monitor'), %known}, 'ZoneMinder::Control::ONVIF';
++@events = ();
++my $t0 = Time::HiRes::time();
++$c->presetGoto({preset => 1});
++my $took = Time::HiRes::time() - $t0;
++check('presetGoto returns without waiting for the camera to settle', $took < 0.5 ? 1 : 0, 1);
++my $pid = $c->{hold_pid} // 0;
++check('the wait runs in a child process', $pid > 0 ? 1 : 0, 1);
++waitpid($pid, 0) if $pid > 0;
++check('the child exits cleanly', $pid > 0 ? $? : -1, 0);
++check('the child resumes detection', resumed(), 1);
++
++unlink $resume_log;
++@events = ();
++$c->presetGoto({preset => 2});
++$pid = $c->{hold_pid} // 0;
++$c->moveConUp({});
++check('a new hold ends the pending wait first', ($pid > 0 and !kill(0, $pid)) ? 1 : 0, 1);
++check('the ended wait did not resume detection', resumed(), 0);
++check('the new hold keeps the pause it took over', join(' ', @events), 'suspend GotoPreset ContinuousMove');
++$c->moveStop({});
++$pid = $c->{hold_pid} // 0;
++waitpid($pid, 0) if $pid > 0;
++check('the release resumes once', resumed(), 1);
++
++# A finished wait is reaped by the next command, not left a zombie until the
++# next hold.
++unlink $resume_log;
++@events = ();
++$c->presetGoto({preset => 1});
++$pid = $c->{hold_pid} // 0;
++sub zombie {
++  open(my $fh, '<', "/proc/$_[0]/stat") or return 0;
++  my $stat = <$fh>;
++  return $stat =~ /\) Z /;
++}
++my $deadline = Time::HiRes::time() + 10;
++Time::HiRes::usleep(50000) while !zombie($pid) and Time::HiRes::time() < $deadline;
++$c->_holdReap;
++check('a finished wait is reaped', (!exists $c->{hold_pid} and waitpid($pid, WNOHANG) == -1) ? 1 : 0, 1);
++
++# The wait must not keep zmcontrol's lock: a flock is shared with a child, and
++# a restarted control server would be refused until the wait ends.
++my $lock_path = "/tmp/zmcontrol-$$.lock";
++open(my $lock, '>', $lock_path) or die "$lock_path: $!";
++flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB()) or die "flock: $!";
++@positions = ([0.1, 0], [0.2, 0], [0.3, 0], [0.4, 0], [0.4, 0]);
++$c->presetGoto({preset => 1});
++$pid = $c->{hold_pid} // 0;
++close($lock);
++open(my $again, '>', $lock_path) or die "$lock_path: $!";
++# The child lets go as soon as it starts; it then waits a second or more.
++my $got = 0;
++$deadline = Time::HiRes::time() + 0.5;
++until (($got = flock($again, Fcntl::LOCK_EX() | Fcntl::LOCK_NB()) ? 1 : 0) or Time::HiRes::time() > $deadline) {
++  Time::HiRes::usleep(20000);
++}
++check('the wait does not hold the control server lock', $got, 1);
++check('(the wait was still running)', ($pid > 0 and kill(0, $pid) and !zombie($pid)) ? 1 : 0, 1);
++close($again);
++waitpid($pid, 0) if $pid > 0;
++delete $c->{hold_pid};
++unlink $lock_path;
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
+-- 
+2.56.1
+
+
+From cfe80de0b4ddd0459bf82f529d384fc2c23c5225 Mon Sep 17 00:00:00 2001
+From: Nic Boet <nic@boet.cc>
+Date: Sat, 12 Dec 2026 09:21:37 -0600
+Subject: [PATCH 3/3] refactor: retire the TapoC520WS_ONVIF control in favour
+ of ONVIF fixes #9092
+
+ONVIF.pm replaced the per-vendor ONVIF copies; the Tapo C520WS one was
+kept only for testing. It is removed with its tests; the auto stop and
+password tests move to ONVIF.pm, and its IPv6 case is already covered by
+test_onvif_ipv6_address.pl. No shipped Controls row used it; rows added
+by hand switch to the ONVIF protocol in the 1.39.61 update.
+---
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 790 ------------------
+ .../ZoneMinder/t/control_ua_timeout_more.t    |   1 -
+ ...vif_autostop.pl => test_onvif_autostop.pl} |  23 +-
+ tests/perl/test_onvif_movemap_position.pl     |   8 +-
+ ..._colon.pl => test_onvif_password_colon.pl} |  19 +-
+ tests/perl/test_tapo_onvif_ipv6.pl            |  75 --
+ 6 files changed, 26 insertions(+), 890 deletions(-)
+ delete mode 100644 scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
+ rename tests/perl/{test_tapo_onvif_autostop.pl => test_onvif_autostop.pl} (72%)
+ rename tests/perl/{test_tapo_onvif_password_colon.pl => test_onvif_password_colon.pl} (59%)
+ delete mode 100644 tests/perl/test_tapo_onvif_ipv6.pl
+
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
+deleted file mode 100644
+index ae274d14c..000000000
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
++++ /dev/null
+@@ -1,790 +0,0 @@
+-# ==========================================================================
+-#
+-# Zoneminder Tapo C520WS Control Protocol Module
+-#
+-# Based on ZoneMinder ONVIF Control Protocol Module
+-# Based on the Netcat onvif script by Andrew Bauer (knnniggett@users.sourceforge.net)
+-#
+-# This program is free software; you can redistribute it and/or
+-# modify it under the terms of the GNU General Public License
+-# as published by the Free Software Foundation; either version 2
+-# of the License, or (at your option) any later version.
+-#
+-# This program is distributed in the hope that it will be useful,
+-# but WITHOUT ANY WARRANTY; without even the implied warranty of
+-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+-# GNU General Public License for more details.
+-#
+-# You should have received a copy of the GNU General Public License
+-# along with this program; if not, write to the Free Software
+-# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+-#
+-# There are perl modules required for this script
+-# Perl modules can be installed using cpan
+-# To install perl modules using cpan requires the make package so (as root)
+-#	apt install make
+-#	cpan
+-#		o conf make /usr/bin/make
+-#		o conf commit
+-# Make sure you have the current cpan version by running (as root)
+-#	cpan CPAN
+-# And make sure your changes will be persistent by running
+-#	cpan YAML
+-#
+-# When you run cpan, you will see a recommendation 
+-# to install a better logging module
+-# which is recommended but not required (your call)
+-#	Log::Log4perl
+-#		cpan Log::Log4perl
+-#
+-# This script requires the following perl modules
+-# If the modules are already installed 
+-# there is no problem running the cpan installer
+-# It will tell you when you run the cpan command if it already exists
+-#	MIME::Base64
+-#		cpan MIME::Base64
+-#	Digest::SHA
+-#		cpan Digest::SHA
+-#	Data::Dumper
+-#		cpan Data::Dumper
+-#	URI
+-#		cpan URI
+-#	DateTime
+-#		cpan DateTime
+-#	Time::HiRes
+-#		cpan Time::HiRes
+-#	LWP::UserAgent
+-#		cpan LWP::UserAgent
+-#
+-# This script is placed into (as of 2023 with Zoneminder 1.36 on Debian 11
+-#    /usr/share/perl5/ZoneMinder/Control
+-# after which you restart Zoneminder to initialize (load) this new script
+-#
+-# For debugging new scripts, view the log in the Zoneminder GUI
+-# or (since the Zoneminder log goes off screen quickly)
+-# Look in /var/log/zm at the control log in file zmcontrol_{monitorID}.log
+-#
+-# ==========================================================================
+-#
+-# This module contains the implementation of onvif protocol
+-#
+-package ZoneMinder::Control::TapoC520WS_ONVIF;
+-
+-use 5.006;
+-use strict;
+-use warnings;
+-use MIME::Base64;
+-use Digest::SHA;
+-use DateTime;
+-use URI;
+-use URI::Escape;
+-use Data::Dumper;
+-
+-require ZoneMinder::Base;
+-require ZoneMinder::Control;
+-
+-our @ISA = qw(ZoneMinder::Control);
+-
+-# Seconds. The camera answers in milliseconds when it is there at all, so this
+-# only ever bounds the case where it is not.
+-use constant HTTP_TIMEOUT => 10;
+-
+-our %CamParams = ();
+-
+-my ( $controlUri, $scheme );
+-
+-# ==========================================================================
+-#
+-# This script sends ONVIF compliant commands and may work with other cameras
+-#
+-# Configuration options (Source->Control tab)
+-# - Control Type: ONVIF
+-# - Control Device: prof0 - this is dependant on camera. It maybe required to sniff the traffic using Wireshark to find this out. If left empty value of "000" will be used.
+-# - Control Address: <scheme>://[<user>:<password>@]<ip_or_host_of_onvif_enabled_camera>[:port][control_uri]
+-# - Auto Stop Timeout: 1.00 - how long shold the camera move for when move command is issued. Value of 1.00 means 1s.
+-# - Track Motion: NOT IMPLEMENTED - this suppose to be a feature for automatic camera scrolling (moving).
+-# - Track Delay: NOT IMPLEMENTED
+-# - Return Location: Home|Preset 1 - NOT IMPLEMENTED
+-#
+-# Absolute minimum required supported "Control Address" would be:
+-#   - 192.168.1.199
+-# This will use the following defaults:
+-#   - port: 80
+-#   - Control Device: 000
+-#   - Control URI: /onvif/PTZ
+-#   - No authentication
+-#   - No Auto Stop Timeout (on movement command the camera will keep moving until it reaches it's edge)
+-#
+-# Example Control Address values:
+-#   - http://user:password@192.168.1.199:888/onvif/device_control :Connect to camera at IP: 192.168.1.199 on port 888 with "username" and "password" credentials using /onvif/device_control URI
+-#   - user:password@192.168.1.199                                 :Connect to camera at IP: 192.168.1.199 on default port 80 with "username" and "password" credentials using default /onvif/PTZ URI
+-#   - 192.168.1.199                                               :Connect to camera at IP: 192.168.1.199 without any authentication and use the default /onvif/PTZ URI over HTTP.
+-#
+-# ==========================================================================
+-
+-use ZoneMinder::Logger qw(:all);
+-use ZoneMinder::Config qw(:all);
+-
+-use Time::HiRes qw( usleep );
+-use LWP::UserAgent;
+-use IO::Socket::SSL;
+-
+-my $profileToken;
+-
+-sub open {
+-  my $self = shift;
+-
+-  $self->loadMonitor();
+-
+-  $profileToken = $self->{Monitor}->{ControlDevice};
+-  if (!$profileToken) { $profileToken = '000'; }
+-
+-  $self->parseControlAddress($self->{Monitor}->{ControlAddress});
+-
+-  $self->{ua} = LWP::UserAgent->new(timeout => HTTP_TIMEOUT);
+-  # Try with SSL verification enabled first
+-  $self->{ua}->ssl_opts(
+-      verify_hostname => 1,
+-      SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_PEER,
+-    );
+-  $self->{ua}->agent('ZoneMinder Control Agent/'.ZoneMinder::Base::ZM_VERSION);
+-
+-  $self->{state} = 'open';
+-  $self->{ssl_verified} = 1;  # Track if we're using SSL verification
+-}
+-
+-sub parseControlAddress {
+-  my $self = shift;
+-  my $controlAddress = shift;
+-
+-  #make sure url start with a scheme
+-  if ( $controlAddress !~ m'^https?://') {
+-    $controlAddress = 'http://'.$controlAddress;
+-  }
+-
+-  my $url = URI->new($controlAddress);
+-  $$self{scheme} = $url->scheme;
+-  @$self{'username','password'} = split /:/, $url->userinfo, 2 if $url->userinfo;
+-  $$self{password} = URI::Escape::uri_unescape($$self{password});
+-
+-  #If we have no explicitly defined port
+-  $$self{port} = $url->port ? $url->port : $url->default_port;
+-  $$self{path} = $url->path ? $url->path : '/onvif/PTZ';
+-
+-  # URI returns an IPv6 host without the brackets a URL and a Host header need.
+-  $$self{address} = $url->host;
+-  $$self{address} = '['.$$self{address}.']' if $$self{address} =~ /:/;
+-  $$self{BaseURL} = $$self{scheme}.'://'.$$self{address}.':'.$$self{port};
+-  Debug("Using address $$self{BaseURL}$$self{path}, username $$self{username}");
+-}
+-
+-sub digestBase64 {
+-  my ($nonce, $date, $password) = @_;
+-  my $shaGenerator = Digest::SHA->new(1);
+-  $shaGenerator->add($nonce . $date . $password);
+-  return encode_base64($shaGenerator->digest, '');
+-}
+-
+-sub authentificationHeader {
+-  my ($username, $password) = @_;
+-  my @set = ('0' ..'9', 'A' .. 'Z', 'a' .. 'z');
+-  my $nonce = join '' => map $set[rand @set], 1 .. 20;
+-
+-  my $nonceBase64 = encode_base64($nonce, '');
+-  my $currentDate = DateTime->now()->iso8601().'Z';
+-
+-  return '
+-<s:Header>
+-  <Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+-    <UsernameToken xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+-      <Username>' . $username . '</Username>
+-      <Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">' . digestBase64($nonce, $currentDate, $password) . '</Password>
+-      <Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">' . $nonceBase64 . '</Nonce>
+-      <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">' . $currentDate . '</Created>
+-    </UsernameToken>
+-  </Security>
+-</s:Header>';
+-}
+-
+-sub sendCmd {
+-  my $self = shift;
+-  my $cmd = shift;
+-  my $msg_body = shift;
+-  my $content_type = shift;
+-  my $result = undef;
+-
+-  my $msg = '
+-    <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'.
+-        ($$self{username} ? authentificationHeader(@$self{'username','password'}) : '') .
+-    $msg_body . '
+-    </s:Envelope>';
+-
+-  $self->printMsg($cmd, 'Tx');
+-
+-  my $server_endpoint = $$self{BaseURL}.$$self{path};
+-  my $req = HTTP::Request->new(POST => $server_endpoint);
+-  $req->header('content-type' => $content_type);
+-  $req->header('Host' => $$self{address} . ':' . $$self{port});
+-  $req->header('content-length' => length($msg));
+-  $req->header('accept-encoding' => 'gzip, deflate');
+-  $req->header('connection' => 'Close');
+-  $req->content($msg);
+-
+-  my $res = $self->{ua}->request($req);
+-  
+-  # If SSL verification failed, retry without verification
+-  if (!$res->is_success && $self->{ssl_verified} && $res->status_line =~ /SSL|certificate|verify/i) {
+-    Warning("SSL certificate verification failed for $server_endpoint (" . $res->status_line . "), retrying without verification");
+-    $self->{ua}->ssl_opts(
+-      verify_hostname => 0,
+-      SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE,
+-      SSL_hostname => ''
+-    );
+-    $self->{ssl_verified} = 0;
+-    $res = $self->{ua}->request($req);
+-  }
+-  
+-  if ( $res->is_success ) {
+-    Debug("Success sending PTZ command, :".$res->content);
+-    $result = !undef;
+-  } else {
+-    Error("After sending PTZ command, camera returned the following error:'".$res->status_line()."'\nMSG:$msg\nResponse:".$res->content);
+-  }
+-  return $result;
+-}
+-
+-sub getCamParams {
+-  my $self = shift;
+-  my $msg = '
+-<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+-  <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-    <GetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
+-      <VideoSourceToken>000</VideoSourceToken>
+-    </GetImagingSettings>
+-  </s:Body>
+-</s:Envelope>';
+-
+-  my $server_endpoint = $$self{BaseURL}.'/onvif/imaging';
+-  my $req = HTTP::Request->new(POST => $server_endpoint);
+-  $req->header('content-type' => 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/imaging/wsdl/GetImagingSettings"');
+-  $req->header('Host' => $$self{address} . ':' . $$self{port});
+-  $req->header('content-length' => length($msg));
+-  $req->header('accept-encoding' => 'gzip, deflate');
+-  $req->header('connection' => 'Close');
+-  $req->content($msg);
+-
+-  my $res = $self->{ua}->request($req);
+-
+-  # If SSL verification failed, retry without verification
+-  if (!$res->is_success && $self->{ssl_verified} && $res->status_line =~ /SSL|certificate|verify/i) {
+-    Warning("SSL certificate verification failed for $server_endpoint (" . $res->status_line . "), retrying without verification");
+-    $self->{ua}->ssl_opts(
+-      verify_hostname => 0,
+-      SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE,
+-      SSL_hostname => ''
+-    );
+-    $self->{ssl_verified} = 0;
+-    $res = $self->{ua}->request($req);
+-  }
+-
+-  if ( $res->is_success ) {
+-    # We should really use an xml or soap library to parse the xml tags
+-    my $content = $res->decoded_content;
+-
+-    if ( $content =~ /.*<tt:(Brightness)>(.+)<\/tt:Brightness>.*/ ) {
+-      $CamParams{$1} = $2;
+-    }
+-    if ( $content =~ /.*<tt:(Contrast)>(.+)<\/tt:Contrast>.*/ ) {
+-      $CamParams{$1} = $2;
+-    }
+-  } else {
+-    Error("Unable to retrieve camera image settings:'".$res->status_line()."'");
+-  }
+-}
+-
+-#autoStop
+-#This makes use of the ZoneMinder Auto Stop Timeout on the Control Tab
+-sub autoStop {
+-  my $self = shift;
+-  my $autostop = shift;
+-  my $iszoom = shift;
+-
+-  if ( $autostop ) {
+-    # Control::loadMonitor already turned AutoStopTimeout into microseconds,
+-    # which is what usleep takes.  A bare flag value (zmcontrol --autostop
+-    # in direct mode gives 1) is a number of seconds.
+-    my $duration = ($autostop < 1000) ? $autostop * 1000000 : int($autostop);
+-    Debug("Calculate duration $duration from autostop($autostop) and AutoStopTimeout ".$self->{Monitor}{AutoStopTimeout});
+-
+-    my $cmd = $controlUri;
+-    my $msg_body;
+-    if ( $iszoom) {
+-      $msg_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>'.$profileToken.'</ProfileToken>
+-    <PanTilt>false</PanTilt>
+-    <Zoom>true</Zoom>
+-  </Stop>
+-</s:Body>';
+-    } else {
+-      $msg_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>'.$profileToken.'</ProfileToken>
+-    <PanTilt>true</PanTilt>
+-    <Zoom>false</Zoom>
+-  </Stop>
+-</s:Body>';
+-    }
+-
+-    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
+-    usleep($duration);
+-    $self->sendCmd($cmd, $msg_body, $content_type);
+-  }
+-}
+-
+-# Reboot
+-sub reboot {
+-  my $self = shift;
+-  my $cmd = '';
+-  my $msg_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <SystemReboot xmlns="http://www.onvif.org/ver10/device/wsdl"/>
+-</s:Body>
+-';
+-
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver10/device/wsdl/SystemReboot"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-# Reset(Reboot) the Camera
+-sub reset {
+-  my $self = shift;
+-  my $cmd = '';
+-  my $msg_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <SystemReboot xmlns="http://www.onvif.org/ver10/device/wsdl"/>
+-</s:Body>
+-';
+-
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver10/device/wsdl/SystemReboot"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-sub moveMap {
+-  my $self = shift;
+-  my $params = shift;
+-  my $x = $self->getParam($params,'xcoord');
+-  my $y = $self->getParam($params,'ycoord');
+-  # ONVIF positions are normalised to -1..1, the click arrives in image pixels
+-  $x = sprintf('%.4f', 2 * $x / ($self->{Monitor}->{Width} || 1) - 1);
+-  $y = sprintf('%.4f', 1 - 2 * $y / ($self->{Monitor}->{Height} || 1));
+-  Debug("Move map to $x x $y");
+-
+-  my $cmd = $controlUri;
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <AbsoluteMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>' . $profileToken . '</ProfileToken>
+-    <Position>
+-      <PanTilt x="'.$x.'" y="'.$y.'" xmlns="http://www.onvif.org/ver10/schema"/>
+-    </Position>
+-    <Speed>
+-      <Zoom x="1" xmlns="http://www.onvif.org/ver10/schema"/>
+-    </Speed>
+-  </AbsoluteMove>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/AbsoluteMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-sub moveRel {
+-  my $self = shift;
+-  my $params = shift;
+-  my $x = $self->getParam($params,'xcoord');
+-  my $speed = $self->getParam($params,'speed');
+-  my $y = $self->getParam($params,'ycoord');
+-  Debug("Move rel to $x x $y");
+-
+-  my $cmd = $controlUri;
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <RelativeMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>' . $profileToken . '</ProfileToken>
+-    <Translation>
+-      <PanTilt x="'.$x.'" y="'.$y.'" xmlns="http://www.onvif.org/ver10/schema" space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"/>
+-      <Zoom x="1"/>
+-    </Translation>
+-  </RelativeMove>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/RelativeMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-sub moveCamera {
+-  my $type = shift;
+-  my $x = shift;
+-  my $y = shift;
+-  my $msg_move_body = '';
+-
+-  if ( $type eq 'move' ) {
+-    $msg_move_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>'.$profileToken.'</ProfileToken>
+-      <Velocity>
+-        <PanTilt x="'.$x.'" y="'.$y.'" xmlns="http://www.onvif.org/ver10/schema"/>
+-      </Velocity>
+-  </ContinuousMove>
+-</s:Body>';
+-  } elsif ( $type eq 'zoom' ) {
+-    $msg_move_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>'.$profileToken.'</ProfileToken>
+-    <Velocity>
+-      <Zoom x="'.$x.'" xmlns="http://www.onvif.org/ver10/schema"/>
+-    </Velocity>
+-  </ContinuousMove>
+-</s:Body>';
+-  }
+-
+-  return $msg_move_body;
+-}
+-
+-#Up Arrow
+-sub moveConUp {
+-  Debug('Move Up');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move", "0", "0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
+-}
+-
+-#Down Arrow
+-sub moveConDown {
+-  Debug('Move Down');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move", "0", "-0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
+-}
+-
+-#Left Arrow
+-sub moveConLeft {
+-  Debug('Move Left');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move", "-0.49", "0");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
+-}
+-
+-#Right Arrow
+-sub moveConRight {
+-  Debug('Move Right');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","0.49","0");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+-}
+-
+-#Zoom In
+-sub zoomConTele {
+-  Debug('Zoom Tele');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("zoom","0.49","0");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout},1);
+-}
+-
+-#Zoom Out
+-sub zoomConWide {
+-  Debug('Zoom Wide');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("zoom","-0.49","0");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout},1);
+-}
+-
+-sub zoomStop {
+-  Debug('Zoom Stop');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>'.$profileToken.'</ProfileToken>
+-    <PanTilt>false</PanTilt>
+-    <Zoom>true</Zoom>
+-  </Stop>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-#Diagonally Up Right Arrow
+-#This camera does not have builtin diagonal commands so we emulate them
+-sub moveConUpRight {
+-  Debug('Move Diagonally Up Right');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","0.5","0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+-}
+-
+-#Diagonally Down Right Arrow
+-#This camera does not have builtin diagonal commands so we emulate them
+-sub moveConDownRight {
+-  Debug('Move Diagonally Down Right');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","0.5","-0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+-}
+-
+-#Diagonally Up Left Arrow
+-#This camera does not have builtin diagonal commands so we emulate them
+-sub moveConUpLeft {
+-  Debug('Move Diagonally Up Left');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","-0.5","0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+-}
+-
+-#Diagonally Down Left Arrow
+-#This camera does not have builtin diagonal commands so we emulate them
+-sub moveConDownLeft {
+-  Debug('Move Diagonally Down Left');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","-0.5","-0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-  $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+-}
+-
+-#Stop
+-sub moveStop {
+-  Debug('Move Stop');
+-  my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = '
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>'.$profileToken.'</ProfileToken>
+-    <PanTilt>true</PanTilt>
+-    <Zoom>true</Zoom>
+-  </Stop>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-#Set Camera Preset
+-sub presetSet {
+-  my $self = shift;
+-  my $params = shift;
+-  my $preset = $self->getParam($params, 'preset');
+-  Debug("Set Preset $preset");
+-  my $cmd = $controlUri;
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <SetPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>' . $profileToken . '</ProfileToken>
+-    <PresetToken>'.$preset.'</PresetToken>
+-  </SetPreset>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/SetPreset"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-#Recall Camera Preset
+-sub presetGoto {
+-  my $self = shift;
+-  my $params = shift;
+-  my $preset = $self->getParam($params, 'preset');
+-
+-  Debug("Goto Preset $preset");
+-  my $cmd = $controlUri;
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>' . $profileToken . '</ProfileToken>
+-    <PresetToken>'.$preset.'</PresetToken>
+-  </GotoPreset>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoPreset"';
+-  $self->sendCmd( $cmd, $msg_body, $content_type );
+-}
+-
+-#Recall Camera Preset
+-sub presetHome {
+-  my $self = shift;
+-  my $params = shift;
+-
+-  Debug("Goto Home preset");
+-  my $cmd = $controlUri;
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <GotoHomePosition xmlns="http://www.onvif.org/ver20/ptz/wsdl">
+-    <ProfileToken>' . $profileToken . '</ProfileToken>
+-  </GotoHomePosition>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition"';
+-  $self->sendCmd( $cmd, $msg_body, $content_type );
+-}
+-
+-#Horizontal Patrol
+-#To be determined if this camera supports this feature
+-sub horizontalPatrol {
+-  Debug('Horizontal Patrol');
+-  my $self = shift;
+-  my $cmd = '';
+-  my $msg ='';
+-  my $content_type = '';
+-  # $self->sendCmd( $cmd, $msg, $content_type );
+-  Error('PTZ Command not implemented in control script.');
+-}
+-
+-#Horizontal Patrol Stop
+-#To be determined if this camera supports this feature
+-sub horizontalPatrolStop {
+-  Debug('Horizontal Patrol Stop');
+-  my $self = shift;
+-  my $cmd = '';
+-  my $msg ='';
+-  my $content_type = '';
+-  #    $self->sendCmd( $cmd, $msg, $content_type );
+-  Error('PTZ Command not implemented in control script.');
+-}
+-
+-# Increase Brightness
+-sub irisAbsOpen {
+-  Debug("Iris $CamParams{Brightness}");
+-  my $self = shift;
+-  my $params = shift;
+-  $self->getCamParams() unless($CamParams{Brightness});
+-  my $step = $self->getParam($params, 'step');
+-  my $max = 100;
+-
+-  $CamParams{Brightness} += $step;
+-  $CamParams{Brightness} = $max if ($CamParams{Brightness} > $max);
+-
+-  my $cmd = 'onvif/imaging';
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <SetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
+-    <VideoSourceToken>000</VideoSourceToken>
+-    <ImagingSettings>
+-      <Brightness xmlns="http://www.onvif.org/ver10/schema">'.$CamParams{Brightness}.'</Brightness>
+-    </ImagingSettings>
+-    <ForcePersistence>true</ForcePersistence>
+-  </SetImagingSettings>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/imaging/wsdl/SetImagingSettings"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-# Decrease Brightness
+-sub irisAbsClose {
+-  Debug("Iris $CamParams{Brightness}");
+-  my $self = shift;
+-  my $params = shift;
+-  $self->getCamParams() unless($CamParams{Brightness});
+-  my $step = $self->getParam($params, 'step');
+-  my $min = 0;
+-
+-  $CamParams{Brightness} -= $step;
+-  $CamParams{Brightness} = $min if ($CamParams{Brightness} < $min);
+-
+-  my $cmd = 'onvif/imaging';
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <SetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
+-    <VideoSourceToken>000</VideoSourceToken>
+-    <ImagingSettings>
+-      <Brightness xmlns="http://www.onvif.org/ver10/schema">'.$CamParams{Brightness}.'</Brightness>
+-    </ImagingSettings>
+-    <ForcePersistence>true</ForcePersistence>
+-  </SetImagingSettings>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/imaging/wsdl/SetImagingSettings"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-# Increase Contrast
+-sub whiteAbsIn {
+-  Debug("Iris $CamParams{Contrast}");
+-  my $self = shift;
+-  my $params = shift;
+-  $self->getCamParams() unless($CamParams{Contrast});
+-  my $step = $self->getParam($params, 'step');
+-  my $max = 100;
+-
+-  $CamParams{Contrast} += $step;
+-  $CamParams{Contrast} = $max if ($CamParams{Contrast} > $max);
+-
+-  my $cmd = 'onvif/imaging';
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <SetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
+-    <VideoSourceToken>000</VideoSourceToken>
+-    <ImagingSettings>
+-      <Contrast xmlns="http://www.onvif.org/ver10/schema">'.$CamParams{Contrast}.'</Contrast>
+-    </ImagingSettings>
+-    <ForcePersistence>true</ForcePersistence>
+-  </SetImagingSettings>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/imaging/wsdl/SetImagingSettings"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-# Decrease Contrast
+-sub whiteAbsOut {
+-  Debug("Iris $CamParams{Contrast}");
+-  my $self = shift;
+-  my $params = shift;
+-  $self->getCamParams() unless($CamParams{Contrast});
+-  my $step = $self->getParam($params, 'step');
+-  my $min = 0;
+-
+-  $CamParams{Contrast} -= $step;
+-  $CamParams{Contrast} = $min if ($CamParams{Contrast} < $min);
+-
+-  my $cmd = 'onvif/imaging';
+-  my $msg_body ='
+-<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+-  <SetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
+-    <VideoSourceToken>000</VideoSourceToken>
+-    <ImagingSettings>
+-      <Contrast xmlns="http://www.onvif.org/ver10/schema">'.$CamParams{Contrast}.'</Contrast>
+-    </ImagingSettings>
+-    <ForcePersistence>true</ForcePersistence>
+-  </SetImagingSettings>
+-</s:Body>';
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/imaging/wsdl/SetImagingSettings"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
+-}
+-
+-1;
+-__END__
+diff --git a/scripts/ZoneMinder/t/control_ua_timeout_more.t b/scripts/ZoneMinder/t/control_ua_timeout_more.t
+index f6b7ffd97..1df40b612 100644
+--- a/scripts/ZoneMinder/t/control_ua_timeout_more.t
++++ b/scripts/ZoneMinder/t/control_ua_timeout_more.t
+@@ -102,7 +102,6 @@ my @modules = (
+   [ 'ZoneMinder::Control::PSIA',                  'Control/PSIA.pm' ],
+   [ 'ZoneMinder::Control::Reolink',               'Control/Reolink.pm' ],
+   [ 'ZoneMinder::Control::Sony',                  'Control/Sony.pm' ],
+-  [ 'ZoneMinder::Control::TapoC520WS_ONVIF',      'Control/TapoC520WS_ONVIF.pm' ],
+   [ 'ZoneMinder::Control::Toshiba_IK_WB11A',      'Control/Toshiba_IK_WB11A.pm' ],
+   [ 'ZoneMinder::Control::Serial_HEX_PelcoD',     'Control/Serial_HEX_PelcoD.pm' ],
+ );
+diff --git a/tests/perl/test_tapo_onvif_autostop.pl b/tests/perl/test_onvif_autostop.pl
+similarity index 72%
+rename from tests/perl/test_tapo_onvif_autostop.pl
+rename to tests/perl/test_onvif_autostop.pl
+index da1eae7a7..c592fe43c 100644
+--- a/tests/perl/test_tapo_onvif_autostop.pl
++++ b/tests/perl/test_onvif_autostop.pl
+@@ -1,13 +1,13 @@
+ #!/usr/bin/perl
+ #
+-# ZoneMinder::Control::TapoC520WS_ONVIF auto stop and zoom stop.
++# ZoneMinder::Control::ONVIF auto stop and zoom stop.
+ #
+-# Control::loadMonitor turns the monitor's Auto Stop Timeout into microseconds.
+-# autoStop multiplied that by itself, so a 1 second timeout slept for
+-# 1000 seconds before the stop was sent.  zoomStop slept for that time, sent
+-# nothing and then logged 'Zoom Stop not implemented'.
++# Control::loadMonitor turns the monitor's Auto Stop Timeout into microseconds;
++# the module sleeps that long and then stops pan/tilt (or zoom).  zoomStop
++# stops the zoom without waiting.  Moved here from the TapoC520WS_ONVIF test
++# when that module was retired, where the timeout had been squared.
+ #
+-# Run as: perl tests/perl/test_tapo_onvif_autostop.pl
++# Run as: perl tests/perl/test_onvif_autostop.pl
+ #
+ use strict;
+ use warnings;
+@@ -21,7 +21,7 @@ BEGIN {
+   }
+ }
+ 
+-use ZoneMinder::Control::TapoC520WS_ONVIF;
++use ZoneMinder::Control::ONVIF;
+ 
+ my $failures = 0;
+ my $passes = 0;
+@@ -43,13 +43,16 @@ my @sleeps;
+ my @bodies;
+ {
+   no warnings 'redefine';
+-  *ZoneMinder::Control::TapoC520WS_ONVIF::usleep = sub ($) { push @sleeps, $_[0]; };
+-  *ZoneMinder::Control::TapoC520WS_ONVIF::sendCmd = sub { push @bodies, $_[2]; return 1; };
++  *ZoneMinder::Control::ONVIF::usleep = sub ($) { push @sleeps, $_[0]; };
++  *ZoneMinder::Control::ONVIF::sendCmd = sub { push @bodies, $_[2]; return 1; };
+ }
+ 
+ # loadMonitor is skipped because Monitor is already set, so give it what
+ # loadMonitor would have: the DB value of 1.5 seconds converted to microseconds.
+-sub control { return bless {Monitor => {AutoStopTimeout => int(1000000 * 1.5)}}, 'ZoneMinder::Control::TapoC520WS_ONVIF'; }
++sub control {
++  return bless {Monitor => {AutoStopTimeout => int(1000000 * 1.5)}, profileToken => '000',
++    onvif_path => '/onvif/PTZ', sense => {Pan => 1, Tilt => 1}}, 'ZoneMinder::Control::ONVIF';
++}
+ 
+ @sleeps = (); @bodies = ();
+ control()->moveConLeft();
+diff --git a/tests/perl/test_onvif_movemap_position.pl b/tests/perl/test_onvif_movemap_position.pl
+index f5f4882f5..df1692fc1 100644
+--- a/tests/perl/test_onvif_movemap_position.pl
++++ b/tests/perl/test_onvif_movemap_position.pl
+@@ -1,10 +1,10 @@
+ #!/usr/bin/perl
+ #
+-# Netcat and TapoC520WS_ONVIF moveMap.
++# Netcat moveMap.
+ #
+ # The web click and zmtrack hand moveMap a point in image pixels, but an
+ # ONVIF AbsoluteMove position is normalised to -1..1, as ONVIF.pm already
+-# converts it.  These modules sent the pixels unchanged.
++# converts it.  Netcat sent the pixels unchanged.
+ #
+ # Run as: perl tests/perl/test_onvif_movemap_position.pl
+ #
+@@ -14,7 +14,6 @@ use FindBin;
+ use lib "$FindBin::Bin/../../scripts/ZoneMinder/lib";
+ 
+ use ZoneMinder::Control::Netcat;
+-use ZoneMinder::Control::TapoC520WS_ONVIF;
+ 
+ my $failures = 0;
+ my $passes = 0;
+@@ -36,10 +35,9 @@ my @bodies;
+ {
+   no warnings 'redefine';
+   *ZoneMinder::Control::Netcat::sendCmd = sub { push @bodies, $_[2]; return 1; };
+-  *ZoneMinder::Control::TapoC520WS_ONVIF::sendCmd = sub { push @bodies, $_[2]; return 1; };
+ }
+ 
+-foreach my $class ('ZoneMinder::Control::Netcat', 'ZoneMinder::Control::TapoC520WS_ONVIF') {
++foreach my $class ('ZoneMinder::Control::Netcat') {
+   my $control = bless {Monitor => {Width => 640, Height => 480}}, $class;
+   foreach my $case ([320, 240, '0.0000', '0.0000'], [0, 0, '-1.0000', '1.0000'], [640, 480, '1.0000', '-1.0000'], [480, 120, '0.5000', '0.5000']) {
+     my ($px, $py, $wx, $wy) = @$case;
+diff --git a/tests/perl/test_tapo_onvif_password_colon.pl b/tests/perl/test_onvif_password_colon.pl
+similarity index 59%
+rename from tests/perl/test_tapo_onvif_password_colon.pl
+rename to tests/perl/test_onvif_password_colon.pl
+index acc7edda9..9637b38dc 100644
+--- a/tests/perl/test_tapo_onvif_password_colon.pl
++++ b/tests/perl/test_onvif_password_colon.pl
+@@ -1,10 +1,11 @@
+ #!/usr/bin/perl
+ #
+-# ZoneMinder::Control::TapoC520WS_ONVIF parseControlAddress with a password
+-# that contains a colon.  The userinfo was split on every colon, so
+-# admin:pa:ss@host gave the password 'pa' and the WS-Security digest was wrong.
++# ZoneMinder::Control::ONVIF _parse_control_address with a password that
++# contains a colon: the userinfo splits on the first colon only, so
++# admin:pa:ss@host keeps the password 'pa:ss'.  Moved here from the
++# TapoC520WS_ONVIF test when that module was retired.
+ #
+-# Run as: perl tests/perl/test_tapo_onvif_password_colon.pl
++# Run as: perl tests/perl/test_onvif_password_colon.pl
+ #
+ use strict;
+ use warnings;
+@@ -17,7 +18,7 @@ BEGIN {
+   }
+ }
+ 
+-use ZoneMinder::Control::TapoC520WS_ONVIF;
++use ZoneMinder::Control::ONVIF;
+ 
+ my $failures = 0;
+ my $passes = 0;
+@@ -35,13 +36,13 @@ sub check {
+   }
+ }
+ 
+-my $c = bless {}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
+-$c->parseControlAddress('admin:pa:ss@192.168.1.10:2020');
++my $c = bless {}, 'ZoneMinder::Control::ONVIF';
++$c->_parse_control_address('admin:pa:ss@192.168.1.10:2020');
+ check('username before the first colon', $$c{username}, 'admin');
+ check('password keeps its colon', $$c{password}, 'pa:ss');
+ 
+-$c = bless {}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
+-$c->parseControlAddress('admin:p%40ss@192.168.1.10:2020');
++$c = bless {}, 'ZoneMinder::Control::ONVIF';
++$c->_parse_control_address('admin:p%40ss@192.168.1.10:2020');
+ check('escaped password is unescaped', $$c{password}, 'p@ss');
+ 
+ print "\n$passes passed, $failures failed\n";
+diff --git a/tests/perl/test_tapo_onvif_ipv6.pl b/tests/perl/test_tapo_onvif_ipv6.pl
+deleted file mode 100644
+index 57eaf7cc1..000000000
+--- a/tests/perl/test_tapo_onvif_ipv6.pl
++++ /dev/null
+@@ -1,75 +0,0 @@
+-#!/usr/bin/perl
+-#
+-# ZoneMinder::Control::TapoC520WS_ONVIF must keep the brackets of an IPv6
+-# Control Address.
+-#
+-# parseControlAddress built BaseURL and the Host header from URI->host, which
+-# returns an IPv6 literal without its brackets, so a camera at [fe80::1]:2020
+-# was sent to the unparseable http://fe80::1:2020 and every command failed.
+-#
+-# Run as: perl tests/perl/test_tapo_onvif_ipv6.pl
+-#
+-use strict;
+-use warnings;
+-use FindBin;
+-use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
+-
+-BEGIN {
+-  if (!eval { require DateTime; 1 }) {
+-    $INC{'DateTime.pm'} = 1;
+-  }
+-}
+-
+-use ZoneMinder::Control::TapoC520WS_ONVIF;
+-
+-my $failures = 0;
+-my $passes = 0;
+-
+-sub check {
+-  my ($name, $got, $want) = @_;
+-  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
+-    $passes++;
+-    print "ok - $name\n";
+-  } else {
+-    $failures++;
+-    print "FAIL - $name\n";
+-    print '  got:  '.(defined $got ? $got : '(undef)')."\n";
+-    print '  want: '.(defined $want ? $want : '(undef)')."\n";
+-  }
+-}
+-
+-package FakeResponse;
+-sub new { return bless {}, shift; }
+-sub is_success { 1 }
+-sub status_line { '200 OK' }
+-sub content { '' }
+-sub decoded_content { '' }
+-
+-package main;
+-
+-my $request;
+-{
+-  no warnings qw(redefine once);
+-  *LWP::UserAgent::request = sub { $request = $_[1]; return FakeResponse->new(); };
+-}
+-
+-sub send_to {
+-  my ($address) = @_;
+-  my $c = bless {ua => LWP::UserAgent->new()}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
+-  $c->parseControlAddress($address);
+-  $request = undef;
+-  $c->sendCmd('stop', '<s:Body/>', 'application/soap+xml');
+-  return ($c, $request);
+-}
+-
+-my ($c, $req) = send_to('http://[fe80::1]:2020');
+-check('IPv6 base url keeps the brackets', $$c{BaseURL}, 'http://[fe80::1]:2020');
+-check('IPv6 request goes to the bracketed url', $req ? $req->uri->as_string : undef, 'http://[fe80::1]:2020/onvif/PTZ');
+-check('IPv6 Host header keeps the brackets', $req ? $req->header('Host') : undef, '[fe80::1]:2020');
+-
+-($c, $req) = send_to('http://192.168.1.10:2020');
+-check('IPv4 base url is unchanged', $$c{BaseURL}, 'http://192.168.1.10:2020');
+-check('IPv4 Host header is unchanged', $req ? $req->header('Host') : undef, '192.168.1.10:2020');
+-
+-print "\n$passes passed, $failures failed\n";
+-exit($failures ? 1 : 0);
+-- 
+2.56.1
+

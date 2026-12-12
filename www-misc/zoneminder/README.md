@@ -1,18 +1,30 @@
-# Track Motion on the Tapo C520WS control
+# Track Motion on ONVIF cameras
 
-`0020-zoneminder_feat-tapo-relative-moves.patch`
-adds the eight relative moves (`moveRelUp` ... `moveRelDownRight`) to the
-`TapoC520WS_ONVIF` control as ONVIF RelativeMove. zmtrack.pl (Track Motion)
-sends these when the control type has Can Move Relative and not Can Move
-Map; without them zmcontrol logs "does not implement 'moveRelRight'" and the
-camera never follows motion. Set up the control type with Can Move
-Relative, Can Move Map off, and Min/Max Pan and Tilt Step as a percentage of
-the camera's travel (default 10).
+`0020-zoneminder_feat-onvif-relative-moves.patch` is the
+ONVIF control branch prepared for upstream (refs ZoneMinder #9092; replaces
+the Tapo-only patch that was here before, as the maintainer asked on #9093):
 
-Needs a ZoneMinder whose zmtrack.pl sends relative moves (master since
-`8facf2ea0`, 2026-11-19); 1.38.x still sends `movePseudoMap`. Not upstream
-yet; drop it once ZoneMinder carries the same commands.
+- `ONVIF.pm` gets the eight relative moves (`moveRelUp` ... `moveRelDownRight`),
+  so zmtrack.pl (Track Motion) moves the camera; Min/Max Pan/Tilt Range limit
+  them, and the Up/Down arrows stop at a set Tilt Range.
+- Which way the camera counts its position is learned from the arrows (or a
+  short nudge before the first relative move), so a Tapo C520WS, which
+  reports tilt upside down, needs no setting.
+- Arrows and presets pause motion detection until the camera stops.
+- `TapoC520WS_ONVIF` is removed.
 
-The directory is unversioned so the patch follows every zoneminder you
-emerge (Portage has no version wildcards for user patches). It applies to
-1.38.6 and the 1.39 snapshots; on 1.38.x it is inert.
+Not carried here: the `version.txt` bump and `db/zm_update-1.39.61.sql`. A local
+patch that marks the database 1.39.61 would make zmupdate skip upstream's real
+1.39.61 update later. So after emerging, by hand:
+
+```sql
+UPDATE Controls SET Protocol = 'ONVIF' WHERE Protocol = 'TapoC520WS_ONVIF';
+UPDATE Controls SET CanMoveRel = 1 WHERE Protocol = 'ONVIF' AND Name IN ('ONVIF Camera', 'ONVIF');
+```
+
+then restart the monitor's control (zmcontrol reads the Control Type at start).
+
+Applies (git apply --check) to `abed97c6b` (1.39.60_pre20261212), `ea1144c53`
+(1.39.60_pre20261209) and master `8711eff46`. It does not apply to 1.38
+(no `db/controls.sql` there, different ONVIF.pm). Drop it once upstream
+carries it.
