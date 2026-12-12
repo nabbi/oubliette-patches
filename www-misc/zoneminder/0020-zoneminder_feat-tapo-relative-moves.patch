@@ -1,7 +1,135 @@
-From d2b67b9ba2715845b5b849b101847cb584640172 Mon Sep 17 00:00:00 2001
+From 630e1c84993ba3c3bdbb2a01ef4acb616379d699 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
-Date: Fri, 11 Dec 2026 20:34:13 -0600
-Subject: [PATCH] feat: relative moves in the Tapo C520WS control, so Track
+Date: Fri, 11 Dec 2026 22:55:07 -0600
+Subject: [PATCH 1/2] fix: Tapo C520WS control logs the address it sends to
+
+TapoC520WS_ONVIF declares $controlUri but never sets it, and every
+command passes it to sendCmd, which logs it with printMsg. So each PTZ
+command, preset and arrow press logged two "Use of uninitialized value"
+warnings from ZoneMinder::Control::printMsg. The request itself went
+to the Control Address all along.
+
+sendCmd now logs the address it posts to. It carries no credentials:
+the user and password are kept apart from BaseURL.
+
+The other modules that log $cmd the same way get it as a defined
+parameter; only this one had the unset variable.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    |  4 +-
+ tests/perl/test_tapo_onvif_send_cmd.pl        | 78 +++++++++++++++++++
+ 2 files changed, 80 insertions(+), 2 deletions(-)
+ create mode 100644 tests/perl/test_tapo_onvif_send_cmd.pl
+
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
+index ae274d14c..5e681671e 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
+@@ -219,9 +219,9 @@ sub sendCmd {
+     $msg_body . '
+     </s:Envelope>';
+ 
+-  $self->printMsg($cmd, 'Tx');
+-
++  # $cmd ($controlUri) is never set; the request goes to the Control Address.
+   my $server_endpoint = $$self{BaseURL}.$$self{path};
++  $self->printMsg($server_endpoint, 'Tx');
+   my $req = HTTP::Request->new(POST => $server_endpoint);
+   $req->header('content-type' => $content_type);
+   $req->header('Host' => $$self{address} . ':' . $$self{port});
+diff --git a/tests/perl/test_tapo_onvif_send_cmd.pl b/tests/perl/test_tapo_onvif_send_cmd.pl
+new file mode 100644
+index 000000000..94a512cb9
+--- /dev/null
++++ b/tests/perl/test_tapo_onvif_send_cmd.pl
+@@ -0,0 +1,78 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control::TapoC520WS_ONVIF sendCmd logs what it sends without
++# warnings.
++#
++# sendCmd passed $controlUri to printMsg, but the module never sets it, so
++# every command warned "Use of uninitialized value $msg"
++# from ZoneMinder::Control::printMsg.  It now logs the address it posts to.
++#
++# Run as: perl tests/perl/test_tapo_onvif_send_cmd.pl
++#
++use strict;
++use warnings;
++use FindBin;
++use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
++
++BEGIN {
++  if (!eval { require DateTime; 1 }) {
++    $INC{'DateTime.pm'} = 1;
++  }
++}
++
++use ZoneMinder::Control::TapoC520WS_ONVIF;
++use HTTP::Response;
++
++my ($failures, $passes) = (0, 0);
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n  got:  ".($got // '(undef)')."\n  want: ".($want // '(undef)')."\n";
++  }
++}
++
++{
++  package Test::UA;
++  sub new { my $class = shift; return bless {requests => []}, $class; }
++  sub request {
++    my ($self, $req) = @_;
++    push @{$self->{requests}}, $req;
++    return HTTP::Response->new(200, 'OK', [], '<ok/>');
++  }
++}
++
++my @logged;
++my @warnings;
++# Only printMsg's: $profileToken is set by open(), which this test skips.
++local $SIG{__WARN__} = sub { push @warnings, $_[0] if $_[0] =~ /\$msg/; };
++{
++  no warnings 'redefine';
++  my $print = \&ZoneMinder::Control::printMsg;
++  *ZoneMinder::Control::printMsg = sub { push @logged, $_[1]; $print->(@_); };
++}
++
++my $ua = Test::UA->new();
++my $c = bless {
++  Monitor => {AutoStopTimeout => 0},
++  ua => $ua,
++  BaseURL => 'http://192.0.2.10:2020',
++  path => '/onvif/service',
++  address => '192.0.2.10',
++  port => 2020,
++}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
++
++$c->moveConLeft({});
++check('a command reaches the camera', scalar(@{$ua->{requests}}), 1);
++check('no warnings while sending', join('', @warnings), '');
++check('the address posted to is logged', $logged[0], 'http://192.0.2.10:2020/onvif/service');
++
++@warnings = ();
++$c->presetHome({});
++check('no warnings on a second command', join('', @warnings), '');
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
+-- 
+2.56.1
+
+
+From 1b749c15d38b7e726126814afb171c821393378b Mon Sep 17 00:00:00 2001
+From: Nic Boet <nic@boet.cc>
+Date: Fri, 11 Dec 2026 22:55:07 -0600
+Subject: [PATCH 2/2] feat: relative moves in the Tapo C520WS control, so Track
  Motion works
 
 zmtrack.pl on a control without Can Move Map, and the Watch view on one
@@ -44,27 +172,22 @@ seen as motion and Track Motion moved the camera away from it. The wait
 runs in a child process, so the control server takes the next command
 at once; a new hold ends a wait still pending.
 
-sendCmd logged $controlUri, which the module never sets, so every
-command warned "Use of uninitialized value $msg" from printMsg; it logs
-the address it posts to instead.
-
 The module header now says how to set up Track Motion with it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 329 ++++++++++++++++--
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 325 ++++++++++++++++--
  tests/perl/test_tapo_onvif_manual_hold.pl     | 166 +++++++++
  tests/perl/test_tapo_onvif_relative_move.pl   | 175 ++++++++++
- tests/perl/test_tapo_onvif_send_cmd.pl        |  78 +++++
+ tests/perl/test_tapo_onvif_send_cmd.pl        |   4 +
  tests/perl/test_tapo_onvif_tilt_limits.pl     | 127 +++++++
- 5 files changed, 838 insertions(+), 37 deletions(-)
+ 5 files changed, 762 insertions(+), 35 deletions(-)
  create mode 100644 tests/perl/test_tapo_onvif_manual_hold.pl
  create mode 100644 tests/perl/test_tapo_onvif_relative_move.pl
- create mode 100644 tests/perl/test_tapo_onvif_send_cmd.pl
  create mode 100644 tests/perl/test_tapo_onvif_tilt_limits.pl
 
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-index ae274d14c..5d0526a73 100644
+index 5e681671e..5d0526a73 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 @@ -102,9 +102,16 @@ my ( $controlUri, $scheme );
@@ -96,18 +219,6 @@ index ae274d14c..5d0526a73 100644
  use IO::Socket::SSL;
  
  my $profileToken;
-@@ -219,9 +228,9 @@ sub sendCmd {
-     $msg_body . '
-     </s:Envelope>';
- 
--  $self->printMsg($cmd, 'Tx');
--
-+  # $cmd ($controlUri) is never set; the request goes to the Control Address.
-   my $server_endpoint = $$self{BaseURL}.$$self{path};
-+  $self->printMsg($server_endpoint, 'Tx');
-   my $req = HTTP::Request->new(POST => $server_endpoint);
-   $req->header('content-type' => $content_type);
-   $req->header('Host' => $$self{address} . ':' . $$self{port});
 @@ -245,6 +254,7 @@ sub sendCmd {
    }
    
@@ -872,89 +983,19 @@ index 000000000..c171bc08d
 +print "\n$passes passed, $failures failed\n";
 +exit($failures ? 1 : 0);
 diff --git a/tests/perl/test_tapo_onvif_send_cmd.pl b/tests/perl/test_tapo_onvif_send_cmd.pl
-new file mode 100644
-index 000000000..92263765a
---- /dev/null
+index 94a512cb9..87934ebbd 100644
+--- a/tests/perl/test_tapo_onvif_send_cmd.pl
 +++ b/tests/perl/test_tapo_onvif_send_cmd.pl
-@@ -0,0 +1,78 @@
-+#!/usr/bin/perl
-+#
-+# ZoneMinder::Control::TapoC520WS_ONVIF sendCmd logs what it sends without
-+# warnings.
-+#
-+# sendCmd passed $controlUri to printMsg, but the module never sets it, so
-+# every command (and every GetStatus) warned "Use of uninitialized value $msg"
-+# from ZoneMinder::Control::printMsg.  It now logs the address it posts to.
-+#
-+# Run as: perl tests/perl/test_tapo_onvif_send_cmd.pl
-+#
-+use strict;
-+use warnings;
-+use FindBin;
-+use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
-+
-+BEGIN {
-+  if (!eval { require DateTime; 1 }) {
-+    $INC{'DateTime.pm'} = 1;
-+  }
-+}
-+
-+use ZoneMinder::Control::TapoC520WS_ONVIF;
-+use HTTP::Response;
-+
-+my ($failures, $passes) = (0, 0);
-+sub check {
-+  my ($name, $got, $want) = @_;
-+  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
-+    $passes++;
-+    print "ok - $name\n";
-+  } else {
-+    $failures++;
-+    print "FAIL - $name\n  got:  ".($got // '(undef)')."\n  want: ".($want // '(undef)')."\n";
-+  }
-+}
-+
-+{
-+  package Test::UA;
-+  sub new { my $class = shift; return bless {requests => []}, $class; }
-+  sub request {
-+    my ($self, $req) = @_;
-+    push @{$self->{requests}}, $req;
-+    return HTTP::Response->new(200, 'OK', [], '<ok/>');
-+  }
-+}
-+
-+my @logged;
-+my @warnings;
-+# Only printMsg's: $profileToken is set by open(), which this test skips.
-+local $SIG{__WARN__} = sub { push @warnings, $_[0] if $_[0] =~ /\$msg/; };
-+{
-+  no warnings 'redefine';
-+  my $print = \&ZoneMinder::Control::printMsg;
-+  *ZoneMinder::Control::printMsg = sub { push @logged, $_[1]; $print->(@_); };
-+}
-+
-+my $ua = Test::UA->new();
-+my $c = bless {
-+  Monitor => {AutoStopTimeout => 0},
-+  ua => $ua,
-+  BaseURL => 'http://192.0.2.10:2020',
-+  path => '/onvif/service',
-+  address => '192.0.2.10',
-+  port => 2020,
-+}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
-+
-+$c->moveRelRight({panstep => 10});
-+check('a command reaches the camera', scalar(@{$ua->{requests}}), 1);
-+check('no warnings while sending', join('', @warnings), '');
-+check('the address posted to is logged', $logged[0], 'http://192.0.2.10:2020/onvif/service');
-+
+@@ -74,5 +74,9 @@ check('the address posted to is logged', $logged[0], 'http://192.0.2.10:2020/onv
+ $c->presetHome({});
+ check('no warnings on a second command', join('', @warnings), '');
+ 
 +@warnings = ();
 +$c->_position();
 +check('no warnings on GetStatus', join('', @warnings), '');
 +
-+print "\n$passes passed, $failures failed\n";
-+exit($failures ? 1 : 0);
+ print "\n$passes passed, $failures failed\n";
+ exit($failures ? 1 : 0);
 diff --git a/tests/perl/test_tapo_onvif_tilt_limits.pl b/tests/perl/test_tapo_onvif_tilt_limits.pl
 new file mode 100644
 index 000000000..166038692
