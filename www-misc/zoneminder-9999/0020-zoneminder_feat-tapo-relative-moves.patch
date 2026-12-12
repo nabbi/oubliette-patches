@@ -1,0 +1,199 @@
+From de75aa599cd52b55673d5923ada3124e67c92ddf Mon Sep 17 00:00:00 2001
+From: Nic Boet <nic@boet.cc>
+Date: Fri, 11 Dec 2026 20:34:13 -0600
+Subject: [PATCH] feat: relative moves in the Tapo C520WS control, so Track
+ Motion works
+
+zmtrack.pl on a control without Can Move Map, and the Watch view on one
+with Can Move Relative, send moveRelUp, moveRelDownLeft and the other
+six directions. TapoC520WS_ONVIF had none of them: zmcontrol logged
+"does not implement 'moveRelRight'" for every alarm and the camera
+never followed motion.
+
+Each direction sends an ONVIF RelativeMove in the generic translation
+space. The pan and tilt steps are a percentage of the camera's travel
+(10 when none is given, capped at 100); the speed options are not sent.
+The module header now says how to set up Track Motion with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 57 +++++++++++-
+ tests/perl/test_tapo_onvif_relative_move.pl   | 91 +++++++++++++++++++
+ 2 files changed, 145 insertions(+), 3 deletions(-)
+ create mode 100644 tests/perl/test_tapo_onvif_relative_move.pl
+
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
+index ae274d14c..77ed27440 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
+@@ -102,9 +102,11 @@ my ( $controlUri, $scheme );
+ # - Control Device: prof0 - this is dependant on camera. It maybe required to sniff the traffic using Wireshark to find this out. If left empty value of "000" will be used.
+ # - Control Address: <scheme>://[<user>:<password>@]<ip_or_host_of_onvif_enabled_camera>[:port][control_uri]
+ # - Auto Stop Timeout: 1.00 - how long shold the camera move for when move command is issued. Value of 1.00 means 1s.
+-# - Track Motion: NOT IMPLEMENTED - this suppose to be a feature for automatic camera scrolling (moving).
+-# - Track Delay: NOT IMPLEMENTED
+-# - Return Location: Home|Preset 1 - NOT IMPLEMENTED
++# - Track Motion: moves the camera towards motion with relative moves. Tick Can Move Relative in the
++#   control type and leave Can Move Map off: moveMap sends an absolute position, not a step.
++#   Min/Max Pan Step and Tilt Step are a percentage of the camera's travel (default 10).
++# - Track Delay: seconds motion detection stays paused after each tracking move
++# - Return Location: Home|Preset 1 - where the camera goes after Return Delay without motion
+ #
+ # Absolute minimum required supported "Control Address" would be:
+ #   - 192.168.1.199
+@@ -422,6 +424,55 @@ sub moveRel {
+   $self->sendCmd($cmd, $msg_body, $content_type);
+ }
+ 
++# Relative moves by direction, sent by the Watch view on a control with
++# Can Move Relative and by zmtrack.pl (Track Motion) on one without Can Move Map.
++# The pan and tilt steps are a percentage of the camera's travel: a step of 10
++# moves a tenth of the way across.  Without a step, or with 0, the camera moves
++# 10%.  The speed options are not sent; the camera moves at its own speed.
++use constant REL_DEFAULT_STEP => 10;
++
++sub _relStep {
++  my $self = shift;
++  my $params = shift;
++  my $name = shift;
++  my $step = $self->getParam($params, $name, REL_DEFAULT_STEP);
++  $step = REL_DEFAULT_STEP if $step !~ /^\d+(?:\.\d+)?$/ or $step <= 0;
++  $step = 100 if $step > 100;
++  return $step / 100;
++}
++
++sub _relMove {
++  my $self = shift;
++  my $params = shift;
++  my $pan = shift;   # -1 left, 1 right, 0 none
++  my $tilt = shift;  # -1 down, 1 up, 0 none
++  my $x = $pan ? sprintf('%.4f', $pan * $self->_relStep($params, 'panstep')) : 0;
++  my $y = $tilt ? sprintf('%.4f', $tilt * $self->_relStep($params, 'tiltstep')) : 0;
++  Debug("Relative move by $x, $y");
++
++  # No space attribute: the default, the generic translation space, is -1..1.
++  my $msg_body = '
++<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
++  <RelativeMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
++    <ProfileToken>'.$profileToken.'</ProfileToken>
++    <Translation>
++      <PanTilt x="'.$x.'" y="'.$y.'" xmlns="http://www.onvif.org/ver10/schema"/>
++    </Translation>
++  </RelativeMove>
++</s:Body>';
++  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/RelativeMove"';
++  $self->sendCmd($controlUri, $msg_body, $content_type);
++}
++
++sub moveRelUp        { Debug('Move Rel Up');         $_[0]->_relMove($_[1],  0,  1) }
++sub moveRelDown      { Debug('Move Rel Down');       $_[0]->_relMove($_[1],  0, -1) }
++sub moveRelLeft      { Debug('Move Rel Left');       $_[0]->_relMove($_[1], -1,  0) }
++sub moveRelRight     { Debug('Move Rel Right');      $_[0]->_relMove($_[1],  1,  0) }
++sub moveRelUpLeft    { Debug('Move Rel Up-Left');    $_[0]->_relMove($_[1], -1,  1) }
++sub moveRelUpRight   { Debug('Move Rel Up-Right');   $_[0]->_relMove($_[1],  1,  1) }
++sub moveRelDownLeft  { Debug('Move Rel Down-Left');  $_[0]->_relMove($_[1], -1, -1) }
++sub moveRelDownRight { Debug('Move Rel Down-Right'); $_[0]->_relMove($_[1],  1, -1) }
++
+ sub moveCamera {
+   my $type = shift;
+   my $x = shift;
+diff --git a/tests/perl/test_tapo_onvif_relative_move.pl b/tests/perl/test_tapo_onvif_relative_move.pl
+new file mode 100644
+index 000000000..d277c38a7
+--- /dev/null
++++ b/tests/perl/test_tapo_onvif_relative_move.pl
+@@ -0,0 +1,91 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control::TapoC520WS_ONVIF relative moves by direction.
++#
++# zmtrack.pl (Track Motion) on a control without Can Move Map, and the Watch
++# view on one with Can Move Relative, send moveRelUp, moveRelDownLeft and so
++# on with --panstep/--tiltstep.  The module had none of them, so zmcontrol
++# refused every command and the camera never followed motion.
++#
++# Run as: perl tests/perl/test_tapo_onvif_relative_move.pl
++#
++use strict;
++use warnings;
++use FindBin;
++use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
++
++BEGIN {
++  # Only used to timestamp the WS-Security header, which sendCmd is stubbed out of here.
++  if (!eval { require DateTime; 1 }) {
++    $INC{'DateTime.pm'} = 1;
++  }
++}
++
++use ZoneMinder::Control::TapoC520WS_ONVIF;
++
++my $failures = 0;
++my $passes = 0;
++
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n";
++    print '  got:  '.(defined $got ? $got : '(undef)')."\n";
++    print '  want: '.(defined $want ? $want : '(undef)')."\n";
++  }
++}
++
++my @sent;
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::TapoC520WS_ONVIF::sendCmd = sub { push @sent, [$_[2], $_[3]]; return 1; };
++}
++
++sub control { return bless {Monitor => {AutoStopTimeout => 0}}, 'ZoneMinder::Control::TapoC520WS_ONVIF'; }
++
++# Sends one command, returns "x,y" of the RelativeMove sent, or what went wrong.
++sub rel {
++  my ($command, $params) = @_;
++  @sent = ();
++  my $c = control();
++  return "no sub $command" if !$c->can($command);
++  $c->$command($params // {});
++  return 'sent '.scalar(@sent).' requests' if @sent != 1;
++  my ($body, $type) = @{$sent[0]};
++  return 'not a RelativeMove' if $body !~ m{<RelativeMove } or $type !~ m{/RelativeMove"};
++  my ($x, $y) = $body =~ m{<Translation>\s*<PanTilt x="([^"]*)" y="([^"]*)"}s;
++  return 'no PanTilt translation' if !defined $y;
++  return "$x,$y";
++}
++
++my %steps = (panstep => 25, tiltstep => 5);
++check('moveRelUp tilts up by the tilt step',              rel('moveRelUp', \%steps),        '0,0.0500');
++check('moveRelDown tilts down by the tilt step',          rel('moveRelDown', \%steps),      '0,-0.0500');
++check('moveRelLeft pans left by the pan step',            rel('moveRelLeft', \%steps),      '-0.2500,0');
++check('moveRelRight pans right by the pan step',          rel('moveRelRight', \%steps),     '0.2500,0');
++check('moveRelUpLeft',                                    rel('moveRelUpLeft', \%steps),    '-0.2500,0.0500');
++check('moveRelUpRight',                                   rel('moveRelUpRight', \%steps),   '0.2500,0.0500');
++check('moveRelDownLeft',                                  rel('moveRelDownLeft', \%steps),  '-0.2500,-0.0500');
++check('moveRelDownRight',                                 rel('moveRelDownRight', \%steps), '0.2500,-0.0500');
++
++# What zmtrack.pl sends for an alarm right of centre (test_zmtrack_pseudo_map.pl).
++check('zmtrack pseudo map options',
++  rel('moveRelRight', {panstep => 9, panspeed => 55}), '0.0900,0');
++
++check('no step moves 10%',         rel('moveRelLeft', {}),                 '-0.1000,0');
++check('a step of 0 moves 10%',     rel('moveRelUp', {tiltstep => 0}),      '0,0.1000');
++check('a step over 100 is capped', rel('moveRelRight', {panstep => 400}),  '1.0000,0');
++check('a non-numeric step moves 10%', rel('moveRelDown', {tiltstep => '1"/><x'}), '0,-0.1000');
++
++@sent = ();
++control()->moveRelRight({panstep => 10});
++my $body = $sent[0] ? $sent[0][0] : '';
++check('no zoom in the translation', ($body =~ m{<Translation>} && $body !~ m{<Zoom}) ? 1 : 0, 1);
++check('no position space on a translation', ($body =~ m{<Translation>} && $body !~ m{PositionGenericSpace}) ? 1 : 0, 1);
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
+-- 
+2.56.1
+
