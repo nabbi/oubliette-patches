@@ -1,4 +1,4 @@
-From de75aa599cd52b55673d5923ada3124e67c92ddf Mon Sep 17 00:00:00 2001
+From beb160f81a84c2d131cf741151716e6ae3930e9e Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Fri, 11 Dec 2026 20:34:13 -0600
 Subject: [PATCH] feat: relative moves in the Tapo C520WS control, so Track
@@ -12,21 +12,31 @@ never followed motion.
 
 Each direction sends an ONVIF RelativeMove in the generic translation
 space. The pan and tilt steps are a percentage of the camera's travel
-(10 when none is given, capped at 100); the speed options are not sent.
+(10 when none is given, capped at 100); a step of 0 leaves that axis
+still, so tilt steps of 0 track by pan only. The speed options are not
+sent.
+
+Min/Max Pan Range and Tilt Range, when set, keep relative moves inside
+that part of the travel (percent of the position range, -100 to 100).
+The module reads the position with GetStatus before such a move and
+cuts the move short at the limit; an axis with a limit is not moved
+when the position cannot be read. On a C520WS, tracking otherwise kept
+tilting towards motion low in the picture until it faced the ground.
+
 The module header now says how to set up Track Motion with it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 57 +++++++++++-
- tests/perl/test_tapo_onvif_relative_move.pl   | 91 +++++++++++++++++++
- 2 files changed, 145 insertions(+), 3 deletions(-)
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 132 +++++++++++++++-
+ tests/perl/test_tapo_onvif_relative_move.pl   | 141 ++++++++++++++++++
+ 2 files changed, 270 insertions(+), 3 deletions(-)
  create mode 100644 tests/perl/test_tapo_onvif_relative_move.pl
 
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-index ae274d14c..77ed27440 100644
+index ae274d14c..dcb2a30bc 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-@@ -102,9 +102,11 @@ my ( $controlUri, $scheme );
+@@ -102,9 +102,14 @@ my ( $controlUri, $scheme );
  # - Control Device: prof0 - this is dependant on camera. It maybe required to sniff the traffic using Wireshark to find this out. If left empty value of "000" will be used.
  # - Control Address: <scheme>://[<user>:<password>@]<ip_or_host_of_onvif_enabled_camera>[:port][control_uri]
  # - Auto Stop Timeout: 1.00 - how long shold the camera move for when move command is issued. Value of 1.00 means 1s.
@@ -35,21 +45,39 @@ index ae274d14c..77ed27440 100644
 -# - Return Location: Home|Preset 1 - NOT IMPLEMENTED
 +# - Track Motion: moves the camera towards motion with relative moves. Tick Can Move Relative in the
 +#   control type and leave Can Move Map off: moveMap sends an absolute position, not a step.
-+#   Min/Max Pan Step and Tilt Step are a percentage of the camera's travel (default 10).
++#   Min/Max Pan Step and Tilt Step are a percentage of the camera's travel (default 10);
++#   a step of 0 leaves that axis still, so Min/Max Tilt Step 0 tracks by pan only.
++#   Min/Max Pan Range and Tilt Range, if set, keep tracking inside that part of the travel
++#   (percent of the position range, -100 to 100; tilt -100 is fully down).
 +# - Track Delay: seconds motion detection stays paused after each tracking move
 +# - Return Location: Home|Preset 1 - where the camera goes after Return Delay without motion
  #
  # Absolute minimum required supported "Control Address" would be:
  #   - 192.168.1.199
-@@ -422,6 +424,55 @@ sub moveRel {
+@@ -245,6 +250,7 @@ sub sendCmd {
+   }
+   
+   if ( $res->is_success ) {
++    $self->{last_response} = $res->content;
+     Debug("Success sending PTZ command, :".$res->content);
+     $result = !undef;
+   } else {
+@@ -422,6 +428,126 @@ sub moveRel {
    $self->sendCmd($cmd, $msg_body, $content_type);
  }
  
 +# Relative moves by direction, sent by the Watch view on a control with
 +# Can Move Relative and by zmtrack.pl (Track Motion) on one without Can Move Map.
 +# The pan and tilt steps are a percentage of the camera's travel: a step of 10
-+# moves a tenth of the way across.  Without a step, or with 0, the camera moves
-+# 10%.  The speed options are not sent; the camera moves at its own speed.
++# moves a tenth of the way across.  Without a step the camera moves 10%; a step
++# of 0 leaves that axis where it is, so Min/Max Tilt Step 0 tracks by pan only.
++# The speed options are not sent; the camera moves at its own speed.
++#
++# Min/Max Pan Range and Min/Max Tilt Range, when set, keep relative moves
++# inside that part of the camera's travel, as a percentage of its position
++# range (-100 to 100; tilt -100 is fully down).  The position is read from the
++# camera (GetStatus) before each move; a move is cut short at the limit, and an
++# axis with a limit is not moved when the position cannot be read.
 +use constant REL_DEFAULT_STEP => 10;
 +
 +sub _relStep {
@@ -57,9 +85,52 @@ index ae274d14c..77ed27440 100644
 +  my $params = shift;
 +  my $name = shift;
 +  my $step = $self->getParam($params, $name, REL_DEFAULT_STEP);
-+  $step = REL_DEFAULT_STEP if $step !~ /^\d+(?:\.\d+)?$/ or $step <= 0;
++  $step = REL_DEFAULT_STEP if !defined($step) or $step !~ /^\d+(?:\.\d+)?$/;
 +  $step = 100 if $step > 100;
 +  return $step / 100;
++}
++
++# The limits of one axis as (min, max) in -1..1, or () when neither is set.
++sub _relLimits {
++  my $self = shift;
++  my $axis = shift;  # Pan or Tilt
++  my ($min, $max) = map { $self->{$_.$axis.'Range'} } qw(Min Max);
++  my @set = grep { defined($_) and $_ =~ /^-?\d+(?:\.\d+)?$/ } ($min, $max);
++  return () if !@set;
++  $min = (defined($min) and $min =~ /^-?\d+(?:\.\d+)?$/) ? $min/100 : -1;
++  $max = (defined($max) and $max =~ /^-?\d+(?:\.\d+)?$/) ? $max/100 : 1;
++  return ($min, $max);
++}
++
++# The camera's pan/tilt position (x, y) from GetStatus, or () if not readable.
++sub _position {
++  my $self = shift;
++  my $msg_body = '
++<s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
++  <GetStatus xmlns="http://www.onvif.org/ver20/ptz/wsdl">
++    <ProfileToken>'.$profileToken.'</ProfileToken>
++  </GetStatus>
++</s:Body>';
++  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GetStatus"';
++  $self->{last_response} = undef;
++  return () if !$self->sendCmd($controlUri, $msg_body, $content_type);
++  my ($attrs) = ($self->{last_response} // '') =~ m{<(?:\w+:)?Position>.*?<(?:\w+:)?PanTilt\b([^>]*)>}s;
++  return () if !defined $attrs;
++  my ($x) = $attrs =~ /\bx="(-?[\d.]+(?:[eE][-+]?\d+)?)"/;
++  my ($y) = $attrs =~ /\by="(-?[\d.]+(?:[eE][-+]?\d+)?)"/;
++  return () if !defined($x) or !defined($y);
++  return ($x, $y);
++}
++
++# Cuts a move of $delta from $pos short at the limits; never moves further out.
++sub _relClamp {
++  my ($pos, $delta, $min, $max) = @_;
++  my $target = $pos + $delta;
++  $target = $max if $delta > 0 and $target > $max;
++  $target = $min if $delta < 0 and $target < $min;
++  my $clamped = $target - $pos;
++  return 0 if ($delta > 0 and $clamped <= 0) or ($delta < 0 and $clamped >= 0);
++  return $clamped;
 +}
 +
 +sub _relMove {
@@ -67,8 +138,29 @@ index ae274d14c..77ed27440 100644
 +  my $params = shift;
 +  my $pan = shift;   # -1 left, 1 right, 0 none
 +  my $tilt = shift;  # -1 down, 1 up, 0 none
-+  my $x = $pan ? sprintf('%.4f', $pan * $self->_relStep($params, 'panstep')) : 0;
-+  my $y = $tilt ? sprintf('%.4f', $tilt * $self->_relStep($params, 'tiltstep')) : 0;
++  my $dx = $pan ? $pan * $self->_relStep($params, 'panstep') : 0;
++  my $dy = $tilt ? $tilt * $self->_relStep($params, 'tiltstep') : 0;
++
++  my @pan_limits = $dx ? $self->_relLimits('Pan') : ();
++  my @tilt_limits = $dy ? $self->_relLimits('Tilt') : ();
++  if (@pan_limits or @tilt_limits) {
++    my ($px, $py) = $self->_position();
++    if (!defined $py) {
++      Warning('Could not read the camera position, so the axes with a range limit are not moved');
++      $dx = 0 if @pan_limits;
++      $dy = 0 if @tilt_limits;
++    } else {
++      $dx = _relClamp($px, $dx, @pan_limits) if @pan_limits;
++      $dy = _relClamp($py, $dy, @tilt_limits) if @tilt_limits;
++    }
++  }
++
++  if (!$dx and !$dy) {
++    Debug('Relative move: nothing to move');
++    return;
++  }
++  my $x = $dx ? sprintf('%.4f', $dx) : 0;
++  my $y = $dy ? sprintf('%.4f', $dy) : 0;
 +  Debug("Relative move by $x, $y");
 +
 +  # No space attribute: the default, the generic translation space, is -1..1.
@@ -99,10 +191,10 @@ index ae274d14c..77ed27440 100644
    my $x = shift;
 diff --git a/tests/perl/test_tapo_onvif_relative_move.pl b/tests/perl/test_tapo_onvif_relative_move.pl
 new file mode 100644
-index 000000000..d277c38a7
+index 000000000..4c4aa892e
 --- /dev/null
 +++ b/tests/perl/test_tapo_onvif_relative_move.pl
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,141 @@
 +#!/usr/bin/perl
 +#
 +# ZoneMinder::Control::TapoC520WS_ONVIF relative moves by direction.
@@ -110,7 +202,8 @@ index 000000000..d277c38a7
 +# zmtrack.pl (Track Motion) on a control without Can Move Map, and the Watch
 +# view on one with Can Move Relative, send moveRelUp, moveRelDownLeft and so
 +# on with --panstep/--tiltstep.  The module had none of them, so zmcontrol
-+# refused every command and the camera never followed motion.
++# refused every command and the camera never followed motion.  A step of 0
++# leaves that axis still; Min/Max Pan/Tilt Range keep moves inside the travel.
 +#
 +# Run as: perl tests/perl/test_tapo_onvif_relative_move.pl
 +#
@@ -145,20 +238,35 @@ index 000000000..d277c38a7
 +}
 +
 +my @sent;
++my $position;  # [x, y] the stub camera reports to GetStatus; undef: GetStatus fails
++my @warnings;
 +{
 +  no warnings 'redefine';
-+  *ZoneMinder::Control::TapoC520WS_ONVIF::sendCmd = sub { push @sent, [$_[2], $_[3]]; return 1; };
++  *ZoneMinder::Control::TapoC520WS_ONVIF::sendCmd = sub {
++    my ($self, $cmd, $body, $type) = @_;
++    if ($body =~ /<GetStatus /) {
++      return 0 if !$position;
++      $self->{last_response} = '<env:Envelope><env:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position>'
++        .'<tt:PanTilt space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace" '
++        .'x="'.$position->[0].'" y="'.$position->[1].'"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></env:Body></env:Envelope>';
++      return 1;
++    }
++    push @sent, [$body, $type];
++    return 1;
++  };
++  *ZoneMinder::Control::TapoC520WS_ONVIF::Warning = sub { push @warnings, $_[0]; };
 +}
 +
-+sub control { return bless {Monitor => {AutoStopTimeout => 0}}, 'ZoneMinder::Control::TapoC520WS_ONVIF'; }
++sub control { return bless {Monitor => {AutoStopTimeout => 0}, @_}, 'ZoneMinder::Control::TapoC520WS_ONVIF'; }
 +
 +# Sends one command, returns "x,y" of the RelativeMove sent, or what went wrong.
 +sub rel {
-+  my ($command, $params) = @_;
++  my ($command, $params, %control) = @_;
 +  @sent = ();
-+  my $c = control();
++  my $c = control(%control);
 +  return "no sub $command" if !$c->can($command);
 +  $c->$command($params // {});
++  return 'nothing sent' if !@sent;
 +  return 'sent '.scalar(@sent).' requests' if @sent != 1;
 +  my ($body, $type) = @{$sent[0]};
 +  return 'not a RelativeMove' if $body !~ m{<RelativeMove } or $type !~ m{/RelativeMove"};
@@ -182,9 +290,43 @@ index 000000000..d277c38a7
 +  rel('moveRelRight', {panstep => 9, panspeed => 55}), '0.0900,0');
 +
 +check('no step moves 10%',         rel('moveRelLeft', {}),                 '-0.1000,0');
-+check('a step of 0 moves 10%',     rel('moveRelUp', {tiltstep => 0}),      '0,0.1000');
++check('a step of 0 does not move that axis',     rel('moveRelUp', {tiltstep => 0}),      'nothing sent');
++check('a diagonal with tilt step 0 only pans',   rel('moveRelDownRight', {panstep => 9, tiltstep => 0}), '0.0900,0');
 +check('a step over 100 is capped', rel('moveRelRight', {panstep => 400}),  '1.0000,0');
 +check('a non-numeric step moves 10%', rel('moveRelDown', {tiltstep => '1"/><x'}), '0,-0.1000');
++
++# Range limits, in percent of the position range.  The stub camera is at
++# pan 0.5, tilt -0.125 (one of the user's C520WS positions, rounded).
++$position = [0.5, -0.125];
++my %floor = (MinTiltRange => -20);
++check('no limit: no GetStatus, full step',
++  rel('moveRelDown', {tiltstep => 10}), '0,-0.1000');
++check('a tilt down is cut short at Min Tilt Range',
++  rel('moveRelDown', {tiltstep => 10}, %floor), '0,-0.0750');
++check('a tilt up is not limited by Min Tilt Range',
++  rel('moveRelUp', {tiltstep => 10}, %floor), '0,0.1000');
++$position = [0.5, -0.2];
++check('at the floor a tilt down does not move',
++  rel('moveRelDown', {tiltstep => 10}, %floor), 'nothing sent');
++check('at the floor a diagonal down only pans',
++  rel('moveRelDownLeft', {panstep => 10, tiltstep => 10}, %floor), '-0.1000,0');
++$position = [0.5, -0.3];
++check('below the floor a tilt up still moves',
++  rel('moveRelUp', {tiltstep => 10}, %floor), '0,0.1000');
++check('below the floor a tilt down does not move',
++  rel('moveRelDown', {tiltstep => 10}, %floor), 'nothing sent');
++$position = [0.9, 0];
++check('a pan is cut short at Max Pan Range',
++  rel('moveRelRight', {panstep => 20}, MaxPanRange => 95), '0.0500,0');
++check('a tilt limit does not limit pan',
++  rel('moveRelRight', {panstep => 20}, %floor), '0.2000,0');
++$position = undef;
++@warnings = ();
++check('position unreadable: the limited axis does not move',
++  rel('moveRelDownRight', {panstep => 10, tiltstep => 10}, %floor), '0.1000,0');
++check('position unreadable: a warning is logged', scalar(@warnings), 1);
++check('position unreadable: an axis without a limit still moves',
++  rel('moveRelRight', {panstep => 10}, %floor), '0.1000,0');
 +
 +@sent = ();
 +control()->moveRelRight({panstep => 10});
