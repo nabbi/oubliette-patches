@@ -12,3 +12,7 @@ the camera's travel (default 10).
 Needs a ZoneMinder whose zmtrack.pl sends relative moves (master since
 `8facf2ea0`, 2026-11-19); 1.38.x still sends `movePseudoMap`. Not upstream
 yet; drop it once ZoneMinder carries the same commands.
+
+The directory is unversioned so the patch follows every zoneminder you
+emerge (Portage has no version wildcards for user patches). It applies to
+1.38.6 and the 1.39 snapshots; on 1.38.x it is inert.
