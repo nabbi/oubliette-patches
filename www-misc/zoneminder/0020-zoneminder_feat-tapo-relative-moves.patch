@@ -1,4 +1,4 @@
-From beb160f81a84c2d131cf741151716e6ae3930e9e Mon Sep 17 00:00:00 2001
+From 2d14ffa42f9a6a4908b29ddcca93e1334f274c54 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Fri, 11 Dec 2026 20:34:13 -0600
 Subject: [PATCH] feat: relative moves in the Tapo C520WS control, so Track
@@ -23,17 +23,25 @@ cuts the move short at the limit; an axis with a limit is not moved
 when the position cannot be read. On a C520WS, tracking otherwise kept
 tilting towards motion low in the picture until it faced the ground.
 
+Presets and the arrow buttons pause motion detection while the camera
+moves, unless the monitor has "Do motion detection during PTZ motion",
+as Dahua_RPC and Reolink_HTTP do. Detection resumes once the position
+stops changing, plus one second. Without this, going to a preset was
+seen as motion and Track Motion moved the camera away from it.
+
 The module header now says how to set up Track Motion with it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 132 +++++++++++++++-
- tests/perl/test_tapo_onvif_relative_move.pl   | 141 ++++++++++++++++++
- 2 files changed, 270 insertions(+), 3 deletions(-)
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 178 +++++++++++++++++-
+ tests/perl/test_tapo_onvif_manual_hold.pl     | 112 +++++++++++
+ tests/perl/test_tapo_onvif_relative_move.pl   | 141 ++++++++++++++
+ 3 files changed, 428 insertions(+), 3 deletions(-)
+ create mode 100644 tests/perl/test_tapo_onvif_manual_hold.pl
  create mode 100644 tests/perl/test_tapo_onvif_relative_move.pl
 
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-index ae274d14c..dcb2a30bc 100644
+index ae274d14c..6b774a8ee 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 @@ -102,9 +102,14 @@ my ( $controlUri, $scheme );
@@ -54,7 +62,15 @@ index ae274d14c..dcb2a30bc 100644
  #
  # Absolute minimum required supported "Control Address" would be:
  #   - 192.168.1.199
-@@ -245,6 +250,7 @@ sub sendCmd {
+@@ -127,6 +132,7 @@ use ZoneMinder::Config qw(:all);
+ 
+ use Time::HiRes qw( usleep );
+ use LWP::UserAgent;
++use Scalar::Util qw(blessed);
+ use IO::Socket::SSL;
+ 
+ my $profileToken;
+@@ -245,6 +251,7 @@ sub sendCmd {
    }
    
    if ( $res->is_success ) {
@@ -62,10 +78,49 @@ index ae274d14c..dcb2a30bc 100644
      Debug("Success sending PTZ command, :".$res->content);
      $result = !undef;
    } else {
-@@ -422,6 +428,126 @@ sub moveRel {
+@@ -341,6 +348,7 @@ sub autoStop {
+     my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
+     usleep($duration);
+     $self->sendCmd($cmd, $msg_body, $content_type);
++    $self->_holdEnd;
+   }
+ }
+ 
+@@ -422,6 +430,157 @@ sub moveRel {
    $self->sendCmd($cmd, $msg_body, $content_type);
  }
  
++# Manual hold: presets and the arrow buttons pause motion detection while the
++# camera moves, unless the monitor has "Do motion detection during PTZ motion",
++# so the move is not seen as motion and Track Motion does not chase it.
++# Detection resumes once the camera has stopped (its position no longer
++# changes, at most MANUAL_SETTLE_MAX seconds) plus MANUAL_HOLD seconds.
++use constant MANUAL_HOLD => 1;
++use constant MANUAL_SETTLE_MAX => 10;
++
++sub _holdStart {
++  my $self = shift;
++  my $mon = $self->{Monitor};
++  return if !blessed($mon) or !$mon->can('suspendMotionDetection') or $mon->{ModectDuringPTZ};
++  $mon->suspendMotionDetection();
++  $self->{held} = 1;
++}
++
++sub _holdEnd {
++  my $self = shift;
++  return if !$self->{held};
++  $self->{held} = 0;
++  my @last = $self->_position();
++  for (my $waited = 0; @last and $waited < MANUAL_SETTLE_MAX; $waited += 0.3) {
++    usleep(300000);
++    my @now = $self->_position();
++    last if !@now or ($now[0] == $last[0] and $now[1] == $last[1]);
++    @last = @now;
++  }
++  usleep(MANUAL_HOLD * 1000000);
++  $self->{Monitor}->resumeMotionDetection();
++}
++
 +# Relative moves by direction, sent by the Watch view on a control with
 +# Can Move Relative and by zmtrack.pl (Track Motion) on one without Can Move Map.
 +# The pan and tilt steps are a percentage of the camera's travel: a step of 10
@@ -189,6 +244,216 @@ index ae274d14c..dcb2a30bc 100644
  sub moveCamera {
    my $type = shift;
    my $x = shift;
+@@ -460,6 +619,7 @@ sub moveConUp {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move", "0", "0.5");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
+ }
+@@ -471,6 +631,7 @@ sub moveConDown {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move", "0", "-0.5");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
+ }
+@@ -482,6 +643,7 @@ sub moveConLeft {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move", "-0.49", "0");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
+ }
+@@ -493,6 +655,7 @@ sub moveConRight {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move","0.49","0");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+ }
+@@ -543,6 +706,7 @@ sub moveConUpRight {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move","0.5","0.5");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+ }
+@@ -555,6 +719,7 @@ sub moveConDownRight {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move","0.5","-0.5");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+ }
+@@ -567,6 +732,7 @@ sub moveConUpLeft {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move","-0.5","0.5");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+ }
+@@ -579,6 +745,7 @@ sub moveConDownLeft {
+   my $cmd = $controlUri;
+   my $msg_body = moveCamera("move","-0.5","-0.5");
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->_holdStart;
+   $self->sendCmd($cmd, $msg_body, $content_type);
+   $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
+ }
+@@ -598,6 +765,7 @@ sub moveStop {
+ </s:Body>';
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
+   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_holdEnd;
+ }
+ 
+ #Set Camera Preset
+@@ -634,7 +802,9 @@ sub presetGoto {
+   </GotoPreset>
+ </s:Body>';
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoPreset"';
++  $self->_holdStart;
+   $self->sendCmd( $cmd, $msg_body, $content_type );
++  $self->_holdEnd;
+ }
+ 
+ #Recall Camera Preset
+@@ -651,7 +821,9 @@ sub presetHome {
+   </GotoHomePosition>
+ </s:Body>';
+   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition"';
++  $self->_holdStart;
+   $self->sendCmd( $cmd, $msg_body, $content_type );
++  $self->_holdEnd;
+ }
+ 
+ #Horizontal Patrol
+diff --git a/tests/perl/test_tapo_onvif_manual_hold.pl b/tests/perl/test_tapo_onvif_manual_hold.pl
+new file mode 100644
+index 000000000..0c44a2161
+--- /dev/null
++++ b/tests/perl/test_tapo_onvif_manual_hold.pl
+@@ -0,0 +1,112 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control::TapoC520WS_ONVIF manual hold.
++#
++# Presets and the arrow buttons pause motion detection while the camera moves
++# (unless the monitor has ModectDuringPTZ), so Track Motion does not chase the
++# move.  Detection resumes once the position stops changing, plus one second.
++# Relative moves (Track Motion's own) are left to zmtrack.pl.
++#
++# Run as: perl tests/perl/test_tapo_onvif_manual_hold.pl
++#
++use strict;
++use warnings;
++use FindBin;
++use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
++
++BEGIN {
++  if (!eval { require DateTime; 1 }) {
++    $INC{'DateTime.pm'} = 1;
++  }
++}
++
++use ZoneMinder::Control::TapoC520WS_ONVIF;
++
++my ($failures, $passes) = (0, 0);
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n  got:  ".($got // '(undef)')."\n  want: ".($want // '(undef)')."\n";
++  }
++}
++
++# What happened, in order: suspend, resume, and the ONVIF actions sent.
++my @events;
++my @positions;  # GetStatus answers, one per call; the last one repeats
++my $slept = 0;
++{
++  package Test::Monitor;
++  sub suspendMotionDetection { push @events, 'suspend' }
++  sub resumeMotionDetection { push @events, 'resume' }
++}
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::TapoC520WS_ONVIF::sendCmd = sub {
++    my ($self, $cmd, $body, $type) = @_;
++    my ($action) = $type =~ m{/wsdl/(\w+)"};
++    if ($action eq 'GetStatus') {
++      my $p = @positions > 1 ? shift @positions : $positions[0];
++      return 0 if !$p;
++      $self->{last_response} = '<tt:Position><tt:PanTilt x="'.$p->[0].'" y="'.$p->[1].'"/></tt:Position>';
++      return 1;
++    }
++    push @events, $action;
++    return 1;
++  };
++  *ZoneMinder::Control::TapoC520WS_ONVIF::usleep = sub ($) { $slept += $_[0] };
++}
++
++sub run {
++  my ($command, $params, %monitor) = @_;
++  @events = ();
++  $slept = 0;
++  my $c = bless {Monitor => bless({AutoStopTimeout => 0, %monitor}, 'Test::Monitor')},
++    'ZoneMinder::Control::TapoC520WS_ONVIF';
++  $c->$command($params // {});
++  return join(' ', @events);
++}
++
++@positions = ([0.5, 0]);
++check('presetGoto holds detection around the move',
++  run('presetGoto', {preset => 2}), 'suspend GotoPreset resume');
++check('presetGoto resumes after about one second once still', $slept >= 1000000 && $slept < 2000000 ? 1 : 0, 1);
++check('presetHome holds detection around the move',
++  run('presetHome'), 'suspend GotoHomePosition resume');
++
++@positions = ([0.1, 0], [0.3, 0], [0.5, 0], [0.5, 0]);
++run('presetGoto', {preset => 1});
++check('waits while the position still changes, then one second', $slept, 3 * 300000 + 1000000);
++
++@positions = (undef);
++check('position unreadable: still resumes', run('presetGoto', {preset => 1}), 'suspend GotoPreset resume');
++
++@positions = ([0.5, 0]);
++check('ModectDuringPTZ: no hold',
++  run('presetGoto', {preset => 2}, ModectDuringPTZ => 1), 'GotoPreset');
++check('an arrow with Auto Stop Timeout holds until the stop',
++  run('moveConRight', {}, AutoStopTimeout => 500000), 'suspend ContinuousMove Stop resume');
++check('an arrow without Auto Stop Timeout keeps holding',
++  run('moveConLeft'), 'suspend ContinuousMove');
++check('Track Motion relative moves are not held',
++  run('moveRelRight', {panstep => 10}), 'RelativeMove');
++
++my $c = bless {Monitor => bless({AutoStopTimeout => 0}, 'Test::Monitor')}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
++@events = ();
++$c->moveConUp({});
++$c->moveStop({});
++check('the release (moveStop) ends the hold', join(' ', @events), 'suspend ContinuousMove Stop resume');
++@events = ();
++$c->moveStop({});
++check('a second moveStop does not resume again', join(' ', @events), 'Stop');
++
++my $plain = bless {Monitor => {AutoStopTimeout => 0}}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
++@events = ();
++$plain->presetGoto({preset => 1});
++check('no monitor object (zmcontrol direct mode): no hold', join(' ', @events), 'GotoPreset');
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
 diff --git a/tests/perl/test_tapo_onvif_relative_move.pl b/tests/perl/test_tapo_onvif_relative_move.pl
 new file mode 100644
 index 000000000..4c4aa892e
