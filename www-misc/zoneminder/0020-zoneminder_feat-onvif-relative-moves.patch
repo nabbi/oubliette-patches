@@ -1,7 +1,7 @@
-From abc36b2dd27430f104fd15b110c8446c627cf07e Mon Sep 17 00:00:00 2001
+From 972b2b438edd280ad9a9e79abcb116b945764fb5 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Sat, 12 Dec 2026 09:21:37 -0600
-Subject: [PATCH 1/3] feat: relative moves in the ONVIF control, so Track
+Subject: [PATCH 1/4] feat: relative moves in the ONVIF control, so Track
  Motion works refs #9092
 
 zmtrack.pl on a control without Can Move Map sends moveRel<Dir> with
@@ -865,10 +865,10 @@ index 000000000..521ea7d11
 2.56.1
 
 
-From c0e29640c5b7afc2e9969a5ba8bf91d3aec738f0 Mon Sep 17 00:00:00 2001
+From c72156f12f1b1d14ce54a33b8440b86c6b597c3d Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Sat, 12 Dec 2026 09:21:37 -0600
-Subject: [PATCH 2/3] feat: ONVIF control pauses motion detection during manual
+Subject: [PATCH 2/4] feat: ONVIF control pauses motion detection during manual
  moves refs #9092
 
 With Track Motion on, a preset or an arrow move is itself motion, and
@@ -1336,10 +1336,10 @@ index 000000000..65ed5f54f
 2.56.1
 
 
-From 84a10e327d1a27679096c02ab115c62cc48a65f6 Mon Sep 17 00:00:00 2001
+From b15aa1edc956b4aecdb78ddd47189029cdb53727 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Sat, 12 Dec 2026 09:21:37 -0600
-Subject: [PATCH 3/3] refactor: retire the TapoC520WS_ONVIF control in favour
+Subject: [PATCH 3/4] refactor: retire the TapoC520WS_ONVIF control in favour
  of ONVIF fixes #9092
 
 ONVIF.pm replaced the per-vendor ONVIF copies; the Tapo C520WS one was
@@ -2392,6 +2392,540 @@ index 57eaf7cc1..000000000
 -
 -print "\n$passes passed, $failures failed\n";
 -exit($failures ? 1 : 0);
+-- 
+2.56.1
+
+
+From ef181ae18e1b2d3c0dfa7b957dc70e9b9de4359d Mon Sep 17 00:00:00 2001
+From: Nic Boet <nic@boet.cc>
+Date: Sat, 12 Dec 2026 13:36:07 -0600
+Subject: [PATCH 4/4] fix: ONVIF relative moves on cameras that report position
+ differently refs #9092
+
+Found on simulated cameras; the Tapo C520WS behaves as before.
+
+A camera that reports MOVING for ever, or whose position wobbles in the
+last digits, never counted as still, so its direction was never learned
+and every relative move was dropped. Still is now a position that holds
+within a thousandth of the range, and MOVING is not believed once the
+position has held for four more reads.
+
+The position is scaled to -1..1 over the range the camera lists in
+GetNodes. A camera that counts in degrees had every nudge taken for the
+jump at the end of an endless pan, and Min/Max Pan and Tilt Range were
+percent of the wrong range on one that counts 0..1.
+
+A nudge that shows nothing is followed by a longer one the other way.
+A slow motor with a coarse position is learned that way instead of being
+taken at the spec's word, a camera at the end of its travel is learned on
+the first press, and one that does not report where it points moves on
+the first press instead of the second.
+
+A translation is cut to the range the camera lists, where it lists a
+shorter one than -1..1 and refuses anything longer.
+
+sendCmd went by the HTTP status alone. Some firmware sends its SOAP
+faults with 200, so a refused command counted as sent and nothing was
+logged. A fault in the reply body is now an Error with its reason, and
+sendCmd returns undef as it does for an HTTP error.
+---
+ .../lib/ZoneMinder/Control/ONVIF.pm           | 121 +++++++++++++++---
+ tests/perl/test_onvif_ipv6_address.pl         |   1 +
+ tests/perl/test_onvif_manual_hold.pl          |   2 +
+ tests/perl/test_onvif_relative_move.pl        | 105 +++++++++++++--
+ tests/perl/test_onvif_soap_fault.pl           |  70 ++++++++++
+ 5 files changed, 265 insertions(+), 34 deletions(-)
+ create mode 100644 tests/perl/test_onvif_soap_fault.pl
+
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+index e8633f169..991d8bad2 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+@@ -404,13 +404,27 @@ sub sendCmd {
+   }
+ 
+   if ($res->is_success) {
+-    return $res;
++    # Some firmware sends a SOAP fault with HTTP 200.
++    my $fault = _soap_fault($res->decoded_content() // '');
++    return $res if !defined $fault;
++    Error("ONVIF command to $url failed: SOAP fault".($fault ne '' ? ": $fault" : ''));
++    return undef;
+   }
+ 
+   Error("ONVIF command to $url failed: " . $res->status_line());
+   return undef;
+ }
+ 
++# The reason of the SOAP fault in a reply body ('' when it gives none), or
++# undef when the reply is not a fault.  Pure function so it is testable
++# without a camera (see tests/perl/test_onvif_soap_fault.pl).
++sub _soap_fault {
++  my $content = shift;
++  return undef if $content !~ m{<(?:[\w.-]+:)?Body\b[^>]*>\s*<(?:[\w.-]+:)?Fault\b}s;
++  my ($reason) = $content =~ m{<(?:[\w.-]+:)?Text\b[^>]*>\s*([^<]*?)\s*</}s;
++  return $reason // '';
++}
++
+ # =========================================================================
+ #  Imaging — Brightness / Contrast
+ # =========================================================================
+@@ -940,8 +954,39 @@ sub moveRel {
+ #  Position and direction
+ # =========================================================================
+ 
+-# The camera's pan/tilt position (x, y) from GetStatus as the camera reports
+-# it, or () if it cannot be read.
++# The pan/tilt ranges of the camera's position space and of its relative
++# translation space, from GetNodes, asked once: { pos => [[min, max], [min,
++# max]], rel => [[min, max], [min, max]] }, each absent when the camera does
++# not list it.  ONVIF's generic spaces are -1..1, but cameras also report
++# position in degrees or in 0..1, and a few take a shorter translation.
++sub _spaces {
++  my $self = shift;
++  return $$self{spaces} if $$self{spaces};
++  my $spaces = $$self{spaces} = {};
++  my $res = $self->sendCmd($$self{onvif_path},
++    '<s:Body><GetNodes xmlns="http://www.onvif.org/ver20/ptz/wsdl"/></s:Body>',
++    'http://www.onvif.org/ver20/ptz/wsdl/GetNodes');
++  return $spaces if !ref($res);
++  my $content = $res->decoded_content() // '';
++  my %tags = (pos => 'AbsolutePanTiltPositionSpace', rel => 'RelativePanTiltTranslationSpace');
++  for my $kind (keys %tags) {
++    while ($content =~ m{<(?:\w+:)?$tags{$kind}>(.*?)</(?:\w+:)?$tags{$kind}>}sg) {
++      my $space = $1;
++      my ($uri) = $space =~ m{<(?:\w+:)?URI>\s*([^<\s]+)};
++      my @range = map {
++        my ($min, $max) = $space =~ m{<(?:\w+:)?${_}Range>\s*<(?:\w+:)?Min>\s*(-?[\d.]+(?:[eE][-+]?\d+)?)\s*</(?:\w+:)?Min>\s*<(?:\w+:)?Max>\s*(-?[\d.]+(?:[eE][-+]?\d+)?)\s*<}s;
++        (defined($max) and $max > $min) ? [$min, $max] : ();
++      } qw(X Y);
++      next if @range != 2;
++      $$spaces{$kind} //= \@range;                    # the first is the default
++      $$spaces{$kind.'_uri'}{$uri} = \@range if defined $uri;
++    }
++  }
++  return $spaces;
++}
++
++# The camera's pan/tilt position (x, y) from GetStatus, scaled to -1..1 over
++# the range the camera counts in (see _spaces), or () if it cannot be read.
+ sub _position {
+   my $self = shift;
+   my $body = '
+@@ -960,6 +1005,15 @@ sub _position {
+   my ($y) = $attrs =~ /\by="(-?[\d.]+(?:[eE][-+]?\d+)?)"/;
+   return () if !defined($x) or !defined($y);
+   my ($status) = $content =~ m{<(?:\w+:)?MoveStatus>.*?<(?:\w+:)?PanTilt>\s*(\w+)}s;
++  my $spaces = $self->_spaces();
++  my ($uri) = $attrs =~ /\bspace="([^"]*)"/;
++  my $range = (defined($uri) && $$spaces{pos_uri}{$uri}) || $$spaces{pos};
++  if ($range) {
++    ($x, $y) = map {
++      my ($min, $max) = @{$range->[$_]};
++      ($min == -1 and $max == 1) ? ($x, $y)[$_] : (($x, $y)[$_] - $min) / ($max - $min) * 2 - 1;
++    } 0 .. 1;
++  }
+   return ($x, $y, defined($status) ? ($status =~ /^MOVING$/i ? 1 : 0) : undef);
+ }
+ 
+@@ -977,29 +1031,37 @@ sub _position {
+ # camera with a short continuous move to find out.  The nudge waits for the
+ # camera to keep still before and after; an arrow does not wait, so it reads
+ # the position once each side and teaches nothing if the camera reports
+-# MOVING as it starts.  A camera without GetStatus, or whose position does
+-# not change on a nudge either way, is taken at the spec's word.  The
++# MOVING as it starts.  A nudge that shows nothing (the end of the travel that
++# way, a slow motor, a position in coarse steps) is followed by a longer one
++# the other way.  A camera without GetStatus, or whose position does not
++# change on a nudge either way, is taken at the spec's word.  The
+ # camera's own Reverse and E-Flip turn every space round together, so they
+ # need nothing here.
+ use constant SENSE_NUDGE => 250000;     # microseconds of the finding nudge
++use constant SENSE_NUDGE_LONG => 750000; # and of the one the other way, after one that showed nothing
++use constant SENSE_NOISE => 0.002;      # a position change this small (a thousandth of the range) is no movement
++use constant SENSE_MOVING_READS => 4;   # reads in one place after which MOVING is not believed
+ use constant SENSE_POLL => 200000;      # microseconds between position reads
+ use constant SENSE_STILL_MAX => 15;     # reads waiting for the camera to keep still
+ 
+ my @AXES = ('Pan', 'Tilt');
+ 
+ # The position once the camera is still: not MOVING (when it reports that) and
+-# the same on two reads in a row.  () if it cannot be read or does not settle
+-# within SENSE_STILL_MAX reads.
++# the same on two reads in a row.  Some cameras wobble in the last digits, so
++# the same is within SENSE_NOISE; some report MOVING for ever, so a position
++# that holds for SENSE_MOVING_READS more reads is still whatever the status
++# says.  () if it cannot be read or does not settle within SENSE_STILL_MAX
++# reads.
+ sub _still {
+   my $self = shift;
+-  my @last;
++  my ($same, @last) = (0);
+   for (my $read = 0; $read < SENSE_STILL_MAX; $read++) {
+     usleep(SENSE_POLL) if $read;
+     my @now = $self->_position();
+     return () if !@now;
+-    next if $now[2];
+-    return @now if @last and $now[0] == $last[0] and $now[1] == $last[1];
++    $same = (@last and abs($now[0] - $last[0]) <= SENSE_NOISE and abs($now[1] - $last[1]) <= SENSE_NOISE) ? $same + 1 : 0;
+     @last = @now;
++    return @now if $same >= ($now[2] ? SENSE_MOVING_READS : 1);
+   }
+   Debug('The camera did not keep still, so its direction was not learned this time');
+   return ();
+@@ -1045,7 +1107,7 @@ sub _senseFinish {
+   return if !@now;
+   for (@todo) {
+     my $moved = $now[$_] - $sample->{from}[$_];
+-    if (!$moved) {
++    if (abs($moved) <= SENSE_NOISE) {
+       $self->_senseStuck($_, $sample->{v}[$_]) if $sample->{wait};
+       next;
+     }
+@@ -1077,15 +1139,16 @@ sub _senseStuck {
+ }
+ 
+ # Learns the direction of the axes in ($vx, $vy) that are still unknown with a
+-# short continuous move that way.  No nudge if the position cannot be read or
+-# the camera does not keep still.
++# short continuous move that way, of $usec microseconds (SENSE_NUDGE without
++# it).  No nudge if the position cannot be read or the camera does not keep
++# still.
+ sub _senseNudge {
+-  my ($self, $vx, $vy) = @_;
++  my ($self, $vx, $vy, $usec) = @_;
+   $self->_senseStart($vx, $vy, 1);
+   return if !$$self{sense_sample};
+   Debug('Nudging the camera to learn which way it counts its position');
+   $self->_send_velocity($vx, $vy, undef);
+-  usleep(SENSE_NUDGE);
++  usleep($usec // SENSE_NUDGE);
+   $self->_send_stop(1, 0);
+   $self->_senseFinish();
+ }
+@@ -1164,11 +1227,20 @@ sub _relMove {
+   );
+   my @unknown = grep { $d[$_] and !$$self{sense}{$AXES[$_]} } 0 .. 1;
+   if (@unknown and !$$self{no_position}) {
+-    $self->_senseNudge(map { $d[$_] && !$$self{sense}{$AXES[$_]} ? ($d[$_] > 0 ? 0.5 : -0.5) : 0 } 0 .. 1);
++    my @v = map { $d[$_] && !$$self{sense}{$AXES[$_]} ? ($d[$_] > 0 ? 0.5 : -0.5) : 0 } 0 .. 1;
++    $self->_senseNudge(@v);
++    # Nothing seen on an axis: at the end of its travel that way, or too small
++    # a nudge to see.  The other way and for longer settles it: either the
++    # position changes, or the camera does not report where it points.
++    my @back = map {
++      my $way = $v[$_] > 0 ? 1 : -1;
++      ($v[$_] and !$$self{sense}{$AXES[$_]} and $$self{sense_stuck}{$AXES[$_]}{$way}
++        and !$$self{sense_stuck}{$AXES[$_]}{-$way}) ? -$v[$_] : 0;
++    } 0 .. 1;
++    $self->_senseNudge(@back, SENSE_NUDGE_LONG) if !$$self{no_position} and grep { $_ } @back;
+     for (@unknown) {
+       next if $$self{sense}{$AXES[$_]} or $$self{no_position};
+-      # Already at the end of its travel that way, too small a nudge to see, or
+-      # the camera did not keep still long enough to try.
++      # The camera did not keep still long enough to try.
+       Debug("$AXES[$_] direction still unknown after the nudge; not moved");
+       $d[$_] = 0;
+     }
+@@ -1199,8 +1271,17 @@ sub _relMove {
+ # own direction (see above).
+ sub _sendRelative {
+   my ($self, $dx, $dy) = @_;
+-  my $x = $dx ? sprintf('%.4f', $dx * ($$self{sense}{Pan} // 1)) : 0;
+-  my $y = $dy ? sprintf('%.4f', $dy * ($$self{sense}{Tilt} // 1)) : 0;
++  my @t = ($dx * ($$self{sense}{Pan} // 1), $dy * ($$self{sense}{Tilt} // 1));
++  # A translation outside the range the camera lists is refused, so a longer
++  # step goes as far as the camera takes in one move.
++  if (my $range = $self->_spaces()->{rel}) {
++    for (0 .. 1) {
++      my ($min, $max) = @{$range->[$_]};
++      $t[$_] = $max if $t[$_] > $max;
++      $t[$_] = $min if $t[$_] < $min;
++    }
++  }
++  my ($x, $y) = map { $_ ? sprintf('%.4f', $_) : 0 } @t;
+   Debug("RelativeMove by $x, $y");
+ 
+   # No space attribute: the default, the generic translation space, is -1..1.
+diff --git a/tests/perl/test_onvif_ipv6_address.pl b/tests/perl/test_onvif_ipv6_address.pl
+index 4a50ac817..e930f675f 100644
+--- a/tests/perl/test_onvif_ipv6_address.pl
++++ b/tests/perl/test_onvif_ipv6_address.pl
+@@ -41,6 +41,7 @@ package FakeResponse;
+ sub new { return bless {}, $_[0]; }
+ sub is_success { 1 }
+ sub status_line { '200 OK' }
++sub decoded_content { '' }
+ 
+ package FakeUA;
+ sub new { return bless {reqs => []}, $_[0]; }
+diff --git a/tests/perl/test_onvif_manual_hold.pl b/tests/perl/test_onvif_manual_hold.pl
+index 65ed5f54f..96bed38c2 100644
+--- a/tests/perl/test_onvif_manual_hold.pl
++++ b/tests/perl/test_onvif_manual_hold.pl
+@@ -69,6 +69,8 @@ sub set_paused { open(my $fh, '>', $paused_file) or die "$paused_file: $!"; prin
+       return HTTP::Response->new(200, 'OK', undef,
+         '<tt:Position><tt:PanTilt x="'.$p->[0].'" y="'.$p->[1].'"/></tt:Position>'.$ms);
+     }
++    # A read, like GetStatus; this camera does not list its spaces.
++    return undef if $action eq 'GetNodes';
+     push @events, $action;
+     return HTTP::Response->new(200, 'OK', undef, '<ok/>');
+   };
+diff --git a/tests/perl/test_onvif_relative_move.pl b/tests/perl/test_onvif_relative_move.pl
+index 521ea7d11..cc46b793c 100644
+--- a/tests/perl/test_onvif_relative_move.pl
++++ b/tests/perl/test_onvif_relative_move.pl
+@@ -47,6 +47,13 @@ sub camera {
+   @sent = @warnings = @infos = ();
+ }
+ sub _clamp { my $v = shift; return $v > 1 ? 1 : $v < -1 ? -1 : $v; }
++# One position or translation space as GetNodes lists it.
++sub _space {
++  my ($tag, $kind, $x, $y) = @_;
++  return "<tt:$tag><tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/$kind</tt:URI>"
++    ."<tt:XRange><tt:Min>$x->[0]</tt:Min><tt:Max>$x->[1]</tt:Max></tt:XRange>"
++    ."<tt:YRange><tt:Min>$y->[0]</tt:Min><tt:Max>$y->[1]</tt:Max></tt:YRange></tt:$tag>";
++}
+ sub _drive {
+   my @d = @_;
+   $cam{pos}[$_] = _clamp($cam{pos}[$_] + $d[$_]) for 0 .. 1;
+@@ -64,31 +71,52 @@ sub _drive {
+       my $moving = $cam{drift_reads} > 0;
+       if ($moving) { _drive(@{$cam{drift}}); $cam{drift_reads}--; }
+       # A fixed camera reports 0,0 wherever it points.
+-      my ($x, $y) = map { sprintf('%.6f', $cam{fixed} ? 0 : $cam{pos}[$_] * $cam{sense}[$_]) } 0 .. 1;
++      my @at = map { $cam{fixed} ? 0 : $cam{pos}[$_] * $cam{sense}[$_] } 0 .. 1;
++      # range: the camera counts min..max, not -1..1.  coarse: in steps that
++      # big.  noise: the last digits wobble from read to read.
++      @at = map { $cam{range}[$_][0] + ($at[$_] + 1) / 2 * ($cam{range}[$_][1] - $cam{range}[$_][0]) } 0 .. 1 if $cam{range};
++      @at = map { sprintf('%.0f', $_ / $cam{coarse}) * $cam{coarse} } @at if $cam{coarse};
++      @at = map { $_ + ($cam{reads} % 2 ? 1 : -1) * $cam{noise} } @at if $cam{noise};
++      my ($x, $y) = map { sprintf('%.6f', $_) } @at;
++      $moving = 1 if $cam{moving_always};
+       my $ms = $cam{movestatus} ? '<tt:MoveStatus><tt:PanTilt>'.($moving ? 'MOVING' : 'IDLE').'</tt:PanTilt></tt:MoveStatus>' : '';
+       return HTTP::Response->new(200, 'OK', undef,
+         '<env:Envelope><env:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position>'
+         .'<tt:PanTilt space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace" '
+         ."x=\"$x\" y=\"$y\"/></tt:Position>$ms</tptz:PTZStatus></tptz:GetStatusResponse></env:Body></env:Envelope>");
+     }
++    if ($op eq 'GetNodes') {
++      return undef if !$cam{range} and !$cam{relmax};
++      my @pos = $cam{range} ? @{$cam{range}} : ([-1, 1], [-1, 1]);
++      my $rel = $cam{relmax} // 1;
++      return HTTP::Response->new(200, 'OK', undef,
++        '<env:Envelope><env:Body><tptz:GetNodesResponse><tptz:PTZNode token="n"><tt:SupportedPTZSpaces>'
++        ._space('AbsolutePanTiltPositionSpace', 'PositionGenericSpace', @pos)
++        ._space('RelativePanTiltTranslationSpace', 'TranslationGenericSpace', [-$rel, $rel], [-$rel, $rel])
++        .'</tt:SupportedPTZSpaces></tptz:PTZNode></tptz:GetNodesResponse></env:Body></env:Envelope>');
++    }
+     push @sent, [$op, $body];
+     if ($op eq 'ContinuousMove') {
++      $cam{slept} = 0;
+       $cam{reads_at_move} //= $cam{reads};
+       my ($x, $y) = $body =~ /<PanTilt x="([^"]*)" y="([^"]*)"/;
+       $cam{vel} = [$x // 0, $y // 0];
+     } elsif ($op eq 'Stop') {
+       # Velocity follows the spec on every camera: it moves a fifth of it.
+-      _drive(map { $cam{vel}[$_] / 5 } 0 .. 1);
++      # speed: a slow motor, which gets as far as the move lasted.
++      _drive(map { $cam{speed} ? $cam{vel}[$_] * $cam{speed} * $cam{slept} / 1e6 : $cam{vel}[$_] / 5 } 0 .. 1);
+       $cam{vel} = [0, 0];
+     } elsif ($op eq 'RelativeMove') {
+       my ($x, $y) = $body =~ /<Translation>\s*<PanTilt x="([^"]*)" y="([^"]*)"/s;
++      # relmax: a translation over what the camera lists is refused.
++      return undef if $cam{relmax} and grep { abs($_) > $cam{relmax} } $x, $y;
+       _drive($x * $cam{sense}[0], $y * $cam{sense}[1]);
+     } elsif ($op eq 'GotoPreset') {
+       $cam{pos} = [@{$cam{preset}}];
+     }
+     return HTTP::Response->new(200, 'OK', undef, '<ok/>');
+   };
+-  *ZoneMinder::Control::ONVIF::usleep = sub ($) {};
++  *ZoneMinder::Control::ONVIF::usleep = sub ($) { $cam{slept} = $_[0]; };
+   *ZoneMinder::Control::ONVIF::Warning = sub { push @warnings, $_[0]; };
+   *ZoneMinder::Control::ONVIF::Info = sub { push @infos, $_[0]; };
+ }
+@@ -147,7 +175,8 @@ check('upside-down pan is learned too', at(), '0.2000,0.0000');
+ camera(sense => [1, -1], pos => [0, -1]);
+ $c = control();
+ $c->moveRelDown({tiltstep => 10});
+-check('fully down, direction unknown: the nudge does not move it, nor does the step', ops().' '.at(), 'ContinuousMove Stop 0.0000,-1.0000');
++check('fully down, direction unknown: the nudge down shows nothing, the one back up teaches it', ops().' '.($$c{sense}{Tilt} // 0), 'ContinuousMove Stop ContinuousMove Stop RelativeMove -1');
++check('fully down, direction unknown: the step takes it down again', at(), '0.0000,-1.0000');
+ 
+ # Still travelling down and left (to a preset, say) when Track Motion asks for
+ # up and right: what the camera does on its own must not be taken for the
+@@ -198,29 +227,27 @@ $c->moveStop();
+ check('an arrow on a still camera: one GetStatus after the release', $cam{reads}, 1);
+ check('an arrow on a still camera: the direction is learned', $$c{sense}{Tilt} // 0, -1);
+ 
+-# A camera whose GetStatus position never changes: after a nudge each way that
+-# shows nothing, the axis takes the spec direction and is no longer nudged.
++# A camera whose GetStatus position never changes: a nudge each way shows
++# nothing, so the axis takes the spec direction and the first press moves.
+ camera(fixed => 1);
+ $c = control();
+ $c->moveRelUp({tiltstep => 10});
+-$c->moveRelUp({tiltstep => 10});
+-check('fixed position: two nudges the same way do not settle it', ($$c{sense}{Tilt} // 0).' '.at(), '0 0.0000,0.2000');
+-@sent = ();
+-$c->moveRelDown({tiltstep => 10});
+-check('fixed position: a nudge each way, then the spec direction', ops().' '.wire(), 'ContinuousMove Stop RelativeMove 0,-0.1000');
++check('fixed position: a nudge each way, then the spec direction', ops().' '.wire(), 'ContinuousMove Stop ContinuousMove Stop RelativeMove 0,0.1000');
++check('fixed position: the nudges cancel out', at(), '0.0000,0.1000');
+ check('fixed position: said once at Info', scalar(@infos), 1);
+ @sent = ();
+ $c->moveRelUp({tiltstep => 10});
+ check('fixed position: no more nudges', ops(), 'RelativeMove');
+ 
+ # Pinned fully down, Track Motion asking down again and again: not mistaken
+-# for a fixed position, so the upside-down tilt is still learned on the way up.
++# for a fixed position, the upside-down tilt is learned from the nudge back up.
+ camera(sense => [1, -1], pos => [0, -1]);
+ $c = control();
+ $c->moveRelDown({tiltstep => 10}) for 1 .. 3;
+-check('pinned at an end: not taken for a fixed position', $$c{sense}{Tilt} // 0, 0);
++check('pinned at an end: not taken for a fixed position', ($$c{sense}{Tilt} // 0).' '.at(), '-1 0.0000,-1.0000');
++check('pinned at an end: one nudge each way, no more', scalar(grep { $_->[0] eq 'ContinuousMove' } @sent), 2);
+ $c->moveRelUp({tiltstep => 10});
+-check('pinned at an end: learned on the way up', ($$c{sense}{Tilt} // 0).' '.at(), '-1 0.0000,-0.8000');
++check('pinned at an end: up moves up', at(), '0.0000,-0.9000');
+ 
+ camera(sense => [1, -1], status => 0);
+ $c = control();
+@@ -344,5 +371,55 @@ check('direction unknown: the Down arrow is a continuous move', ops(), 'Continuo
+ $c->moveConDown();
+ check('after it the Down arrow ends at Min Tilt Range', ops().' '.at(), 'RelativeMove 0.0000,-0.2000');
+ 
++# --- other firmware --------------------------------------------------------
++
++# Some cameras report MOVING for ever.  A position that holds over several
++# reads is still, whatever the status says.
++camera(sense => [1, -1], movestatus => 1, moving_always => 1);
++$c = control();
++$c->moveRelUp({tiltstep => 10});
++check('always MOVING: the direction is learned and the step goes up', ops().' '.wire(), 'ContinuousMove Stop RelativeMove 0,-0.1000');
++
++# The last digits of the position wobble on some cameras: not movement.
++camera(sense => [1, -1], noise => 0.0005);
++$c = control();
++$c->moveRelUp({tiltstep => 10});
++check('a position that wobbles: the direction is learned and the step goes up', ops().' '.wire(), 'ContinuousMove Stop RelativeMove 0,-0.1000');
++camera(fixed => 1, noise => 0.0005);
++$c = control();
++$c->moveRelUp({tiltstep => 10});
++check('a fixed position that wobbles: the wobble is not taken for a direction', ($$c{sense}{Tilt} // 0).' '.wire(), '1 0,0.1000');
++
++# Position in degrees (GetNodes says -180..180 and -90..90): a nudge is a few
++# degrees, not the jump at the end of an endless pan.
++camera(sense => [-1, 1], range => [[-180, 180], [-90, 90]]);
++$c = control();
++$c->moveRelRight({panstep => 10});
++check('position in degrees: the pan direction is learned', ($$c{sense}{Pan} // 0).' '.ops(), '-1 ContinuousMove Stop RelativeMove');
++check('position in degrees: the step goes right', at(), '0.2000,0.0000');
++# Min/Max Tilt Range are percent of the range the camera counts in.
++camera(range => [[0, 1], [0, 1]], pos => [0, 0.15]);
++$c = control(sense => {Pan => 1, Tilt => 1}, MinTiltRange => -20, MaxTiltRange => 20);
++$c->moveRelUp({tiltstep => 10});
++check('position 0..1: a tilt up stops at Max Tilt Range', at(), '0.0000,0.2000');
++$cam{pos} = [0, -0.15];
++$c->moveRelDown({tiltstep => 10});
++check('position 0..1: a tilt down stops at Min Tilt Range', at(), '0.0000,-0.2000');
++
++# A slow motor and a position in steps of 0.1: the quarter-second nudge does
++# not show.  A longer one the other way does, and the first press moves.
++camera(sense => [1, -1], speed => 0.24, coarse => 0.1);
++$c = control();
++$c->moveRelUp({tiltstep => 10});
++check('nudge too small to see: a longer one the other way, then the step', ops(), 'ContinuousMove Stop ContinuousMove Stop RelativeMove');
++check('nudge too small to see: the upside-down tilt is learned', ($$c{sense}{Tilt} // 0).' '.wire(), '-1 0,-0.1000');
++
++# A camera that lists a smaller translation range than -1..1 refuses a longer
++# move: the step is cut to what it takes.
++camera(relmax => 0.05);
++$c = control(sense => {Pan => 1, Tilt => 1});
++$c->moveRelUpRight({panstep => 10, tiltstep => 10});
++check('translation range 0.05: the step is cut to it', wire().' '.at(), '0.0500,0.0500 0.0500,0.0500');
++
+ print "\n$passes passed, $failures failed\n";
+ exit($failures ? 1 : 0);
+diff --git a/tests/perl/test_onvif_soap_fault.pl b/tests/perl/test_onvif_soap_fault.pl
+new file mode 100644
+index 000000000..a23ea5fb1
+--- /dev/null
++++ b/tests/perl/test_onvif_soap_fault.pl
+@@ -0,0 +1,70 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control::ONVIF::sendCmd and SOAP faults.
++#
++# sendCmd took any HTTP 2xx reply for success.  Some firmware sends its SOAP
++# faults with HTTP 200, so a refused command (no RelativeMove on this camera,
++# say) looked sent and nothing was logged.
++#
++# Run as: perl tests/perl/test_onvif_soap_fault.pl
++#
++use strict;
++use warnings;
++use FindBin;
++use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
++
++use HTTP::Response;
++use ZoneMinder::Control::ONVIF;
++
++my ($failures, $passes) = (0, 0);
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '(undef)') eq (defined $want ? $want : '(undef)')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n  got:  ".($got // '(undef)')."\n  want: ".($want // '(undef)')."\n";
++  }
++}
++
++my $fault = '<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope">'
++  .'<SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Receiver</SOAP-ENV:Value>'
++  .'<SOAP-ENV:Subcode><SOAP-ENV:Value>ter:ActionNotSupported</SOAP-ENV:Value></SOAP-ENV:Subcode></SOAP-ENV:Code>'
++  .'<SOAP-ENV:Reason><SOAP-ENV:Text xml:lang="en">Optional Action Not Implemented</SOAP-ENV:Text></SOAP-ENV:Reason>'
++  .'</SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>';
++my $ok = '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>'
++  .'<tptz:RelativeMoveResponse xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"/></s:Body></s:Envelope>';
++
++check('a fault: its reason', ZoneMinder::Control::ONVIF::_soap_fault($fault), 'Optional Action Not Implemented');
++check('a fault without a reason', ZoneMinder::Control::ONVIF::_soap_fault('<s:Envelope><s:Body><s:Fault/></s:Body></s:Envelope>'), '');
++check('a reply is not a fault', ZoneMinder::Control::ONVIF::_soap_fault($ok), undef);
++check('a reply that only mentions Fault is not one',
++  ZoneMinder::Control::ONVIF::_soap_fault('<s:Envelope><s:Body><r:Response><r:Fault>none</r:Fault></r:Response></s:Body></s:Envelope>'), undef);
++check('an empty body is not a fault', ZoneMinder::Control::ONVIF::_soap_fault(''), undef);
++
++# Through sendCmd, with a user agent that answers HTTP 200 whatever the body.
++my ($reply, @errors);
++{
++  package FakeUA;
++  sub new { return bless {}, shift; }
++  sub request { return HTTP::Response->new(200, 'OK', undef, $reply); }
++}
++{
++  no warnings qw(redefine once);
++  *ZoneMinder::Control::ONVIF::Error = sub { push @errors, $_[0]; };
++  *ZoneMinder::Control::ONVIF::printMsg = sub {};
++}
++my $c = bless {ua => FakeUA->new(), BaseURL => 'http://192.0.2.1', host => '192.0.2.1', port => 80,
++  username => 'u', password => 'p'}, 'ZoneMinder::Control::ONVIF';
++
++$reply = $ok;
++check('HTTP 200 with a reply: sendCmd returns it', ref($c->sendCmd('/onvif/PTZ', '<s:Body/>', 'urn:x')), 'HTTP::Response');
++check('HTTP 200 with a reply: nothing logged', scalar(@errors), 0);
++$reply = $fault;
++check('HTTP 200 with a fault: sendCmd fails', $c->sendCmd('/onvif/PTZ', '<s:Body/>', 'urn:x'), undef);
++check('HTTP 200 with a fault: logged once, with the reason',
++  scalar(@errors).' '.(($errors[0] // '') =~ /SOAP fault: Optional Action Not Implemented$/ ? 'reason' : 'no reason'), '1 reason');
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
 -- 
 2.56.1
 

@@ -11,6 +11,12 @@ the Tapo-only patch that was here before, as the maintainer asked on #9093):
   short nudge before the first relative move), so a Tapo C520WS, which
   reports tilt upside down, needs no setting.
 - Arrows and presets pause motion detection until the camera stops.
+- Other firmware (part 4 of the patch, not in the upstream PR yet; found on
+  simulated cameras, the C520WS should behave as before): a camera that
+  reports MOVING for ever or whose position wobbles, position in degrees or
+  0..1 (read from GetNodes), a nudge too small to see (a longer one the other
+  way follows), a translation range shorter than -1..1, and a SOAP fault sent
+  with HTTP 200 is logged as an error.
 - `TapoC520WS_ONVIF` is removed.
 
 Not carried here: the `version.txt` bump and `db/zm_update-1.39.61.sql`. A local
