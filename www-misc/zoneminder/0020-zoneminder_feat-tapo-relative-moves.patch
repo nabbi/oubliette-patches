@@ -1,4 +1,4 @@
-From 1dd35b71c351a06dc9c9c3e5ea78c04bea982021 Mon Sep 17 00:00:00 2001
+From d9ae95a12b58b536e75544604c46d2c419c90836 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Fri, 11 Dec 2026 20:34:13 -0600
 Subject: [PATCH] feat: relative moves in the Tapo C520WS control, so Track
@@ -23,10 +23,11 @@ cuts the move short at the limit; an axis with a limit is not moved
 when the position cannot be read. On a C520WS, tracking otherwise kept
 tilting towards motion low in the picture until it faced the ground.
 
-The C520WS reports tilt upside down in GetStatus (y=1.0 when fully
-down) although a negative tilt still moves it down, so the module flips
-the tilt it reads. Without that, Min Tilt Range was on the wrong side:
-tilting down stopped short or never stopped at all.
+The C520WS has tilt upside down in GetStatus and RelativeMove: y=1.0
+when fully down, and a relative y of -0.2 tilts it up. ContinuousMove is
+the right way round. The module turns tilt round on both, so its steps
+and ranges have negative = down. Without that, tracking and a limited
+Down arrow tilted the wrong way and Min Tilt Range was on the wrong side.
 
 Min/Max Tilt Range also limit the Up and Down arrows. Toward a limit
 the arrow sends a RelativeMove that ends there (a Stop on release or
@@ -47,17 +48,17 @@ The module header now says how to set up Track Motion with it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 322 ++++++++++++++++--
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 325 ++++++++++++++++--
  tests/perl/test_tapo_onvif_manual_hold.pl     | 166 +++++++++
- tests/perl/test_tapo_onvif_relative_move.pl   | 152 +++++++++
- tests/perl/test_tapo_onvif_tilt_limits.pl     | 126 +++++++
- 4 files changed, 731 insertions(+), 35 deletions(-)
+ tests/perl/test_tapo_onvif_relative_move.pl   | 175 ++++++++++
+ tests/perl/test_tapo_onvif_tilt_limits.pl     | 127 +++++++
+ 4 files changed, 758 insertions(+), 35 deletions(-)
  create mode 100644 tests/perl/test_tapo_onvif_manual_hold.pl
  create mode 100644 tests/perl/test_tapo_onvif_relative_move.pl
  create mode 100644 tests/perl/test_tapo_onvif_tilt_limits.pl
 
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-index ae274d14c..9b7fe8ddc 100644
+index ae274d14c..5c0f907d4 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 @@ -102,9 +102,16 @@ my ( $controlUri, $scheme );
@@ -105,7 +106,7 @@ index ae274d14c..9b7fe8ddc 100644
    }
  }
  
-@@ -422,6 +433,258 @@ sub moveRel {
+@@ -422,6 +433,261 @@ sub moveRel {
    $self->sendCmd($cmd, $msg_body, $content_type);
  }
  
@@ -238,8 +239,10 @@ index ae274d14c..9b7fe8ddc 100644
 +}
 +
 +# The camera's pan/tilt position (x, y) from GetStatus, or () if not readable,
-+# with tilt -1 fully down.  The C520WS reports tilt upside down (y=1 when fully
-+# down) although its moves are not: a negative tilt moves down.
++# with tilt -1 fully down.  The C520WS has tilt upside down in GetStatus and
++# RelativeMove (y=1 is fully down, a relative y of -0.2 tilts up), though not
++# in ContinuousMove; this module turns it round both ways, so its own tilt
++# values have negative = down throughout.
 +sub _position {
 +  my $self = shift;
 +  my $msg_body = '
@@ -299,11 +302,12 @@ index ae274d14c..9b7fe8ddc 100644
 +  $self->_sendRelative($dx, $dy);
 +}
 +
++# Sends a RelativeMove by ($dx, $dy), tilt negative = down (see _position).
 +sub _sendRelative {
 +  my ($self, $dx, $dy) = @_;
 +  my $x = $dx ? sprintf('%.4f', $dx) : 0;
-+  my $y = $dy ? sprintf('%.4f', $dy) : 0;
-+  Debug("Relative move by $x, $y");
++  my $y = $dy ? sprintf('%.4f', -$dy) : 0;
++  Debug("Relative move by $x, ".($dy ? sprintf('%.4f', $dy) : 0).' (tilt sent upside down)');
 +
 +  # No space attribute: the default, the generic translation space, is -1..1.
 +  my $msg_body = '
@@ -364,7 +368,7 @@ index ae274d14c..9b7fe8ddc 100644
  sub moveCamera {
    my $type = shift;
    my $x = shift;
-@@ -457,10 +720,8 @@ sub moveCamera {
+@@ -457,10 +723,8 @@ sub moveCamera {
  sub moveConUp {
    Debug('Move Up');
    my $self = shift;
@@ -377,7 +381,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
  
-@@ -468,10 +729,8 @@ sub moveConUp {
+@@ -468,10 +732,8 @@ sub moveConUp {
  sub moveConDown {
    Debug('Move Down');
    my $self = shift;
@@ -390,7 +394,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
  
-@@ -479,10 +738,8 @@ sub moveConDown {
+@@ -479,10 +741,8 @@ sub moveConDown {
  sub moveConLeft {
    Debug('Move Left');
    my $self = shift;
@@ -403,7 +407,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
  
-@@ -490,10 +747,8 @@ sub moveConLeft {
+@@ -490,10 +750,8 @@ sub moveConLeft {
  sub moveConRight {
    Debug('Move Right');
    my $self = shift;
@@ -416,7 +420,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
  
-@@ -540,10 +795,8 @@ sub zoomStop {
+@@ -540,10 +798,8 @@ sub zoomStop {
  sub moveConUpRight {
    Debug('Move Diagonally Up Right');
    my $self = shift;
@@ -429,7 +433,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
  
-@@ -552,10 +805,8 @@ sub moveConUpRight {
+@@ -552,10 +808,8 @@ sub moveConUpRight {
  sub moveConDownRight {
    Debug('Move Diagonally Down Right');
    my $self = shift;
@@ -442,7 +446,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
  
-@@ -564,10 +815,8 @@ sub moveConDownRight {
+@@ -564,10 +818,8 @@ sub moveConDownRight {
  sub moveConUpLeft {
    Debug('Move Diagonally Up Left');
    my $self = shift;
@@ -455,7 +459,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
  
-@@ -576,10 +825,8 @@ sub moveConUpLeft {
+@@ -576,10 +828,8 @@ sub moveConUpLeft {
  sub moveConDownLeft {
    Debug('Move Diagonally Down Left');
    my $self = shift;
@@ -468,7 +472,7 @@ index ae274d14c..9b7fe8ddc 100644
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
  
-@@ -598,6 +845,7 @@ sub moveStop {
+@@ -598,6 +848,7 @@ sub moveStop {
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
    $self->sendCmd($cmd, $msg_body, $content_type);
@@ -476,7 +480,7 @@ index ae274d14c..9b7fe8ddc 100644
  }
  
  #Set Camera Preset
-@@ -634,7 +882,9 @@ sub presetGoto {
+@@ -634,7 +885,9 @@ sub presetGoto {
    </GotoPreset>
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoPreset"';
@@ -486,7 +490,7 @@ index ae274d14c..9b7fe8ddc 100644
  }
  
  #Recall Camera Preset
-@@ -651,7 +901,9 @@ sub presetHome {
+@@ -651,7 +904,9 @@ sub presetHome {
    </GotoHomePosition>
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition"';
@@ -670,10 +674,10 @@ index 000000000..ceda1f72d
 +exit($failures ? 1 : 0);
 diff --git a/tests/perl/test_tapo_onvif_relative_move.pl b/tests/perl/test_tapo_onvif_relative_move.pl
 new file mode 100644
-index 000000000..f12a48bd9
+index 000000000..c171bc08d
 --- /dev/null
 +++ b/tests/perl/test_tapo_onvif_relative_move.pl
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,175 @@
 +#!/usr/bin/perl
 +#
 +# ZoneMinder::Control::TapoC520WS_ONVIF relative moves by direction.
@@ -751,7 +755,21 @@ index 000000000..f12a48bd9
 +  return 'not a RelativeMove' if $body !~ m{<RelativeMove } or $type !~ m{/RelativeMove"};
 +  my ($x, $y) = $body =~ m{<Translation>\s*<PanTilt x="([^"]*)" y="([^"]*)"}s;
 +  return 'no PanTilt translation' if !defined $y;
-+  return "$x,$y";
++  return "$x,".camera_tilt($y);
++}
++
++# The C520WS takes relative tilt upside down, as it reports its position: on
++# the wire y=-0.2 moves it up.  Results below are given with negative = down.
++sub camera_tilt { my $y = shift; return $y == 0 ? $y : sprintf('%.4f', -$y); }
++
++# The raw RelativeMove y sent, as the camera sees it.
++sub wire_y {
++  my ($command, $params, %control) = @_;
++  @sent = ();
++  control(%control)->$command($params // {});
++  return 'nothing sent' if !@sent;
++  my ($y) = $sent[0][0] =~ m{<Translation>\s*<PanTilt x="[^"]*" y="([^"]*)"}s;
++  return $y;
 +}
 +
 +my %steps = (panstep => 25, tiltstep => 5);
@@ -810,6 +828,15 @@ index 000000000..f12a48bd9
 +$position = [0.476190, 0.40625];
 +check('C520WS tilted up: a tilt down moves the full step',
 +  rel('moveRelDown', {tiltstep => 10}, %floor), '0,-0.1000');
++# The user's C520WS at the top (GetStatus y=-1.000000), Min Tilt Range 1:
++# moveRelDown --tiltstep=20 did nothing, because y=-0.2 on the wire tilted it
++# further up.  Down must go out as a positive y.
++$position = [0.321429, 1];
++check('C520WS at the top: a tilt down goes out as a positive y',
++  wire_y('moveRelDown', {tiltstep => 20}, MinTiltRange => 1), '0.2000');
++check('C520WS at the top: a tilt up is not sent',
++  wire_y('moveRelUp', {tiltstep => 20}, MinTiltRange => 1), 'nothing sent');
++check('a tilt up goes out as a negative y', wire_y('moveRelUp', {tiltstep => 20}), '-0.2000');
 +$position = undef;
 +@warnings = ();
 +check('position unreadable: the limited axis does not move',
@@ -828,10 +855,10 @@ index 000000000..f12a48bd9
 +exit($failures ? 1 : 0);
 diff --git a/tests/perl/test_tapo_onvif_tilt_limits.pl b/tests/perl/test_tapo_onvif_tilt_limits.pl
 new file mode 100644
-index 000000000..7e32bfdba
+index 000000000..166038692
 --- /dev/null
 +++ b/tests/perl/test_tapo_onvif_tilt_limits.pl
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,127 @@
 +#!/usr/bin/perl
 +#
 +# ZoneMinder::Control::TapoC520WS_ONVIF tilt limits on the arrow buttons.
@@ -899,7 +926,8 @@ index 000000000..7e32bfdba
 +  return 'nothing' if !@sent;
 +  return join ' ', map {
 +    my $b = $_;
-+    $b =~ m{<RelativeMove .*?<PanTilt x="([^"]*)" y="([^"]*)"}s ? "Rel $1,$2"
++    # Relative tilt as the C520WS takes it, upside down: shown negative = down.
++    $b =~ m{<RelativeMove .*?<PanTilt x="([^"]*)" y="([^"]*)"}s ? "Rel $1,".($2 == 0 ? $2 : sprintf('%.4f', -$2))
 +      : $b =~ m{<ContinuousMove .*?<PanTilt x="([^"]*)" y="([^"]*)"}s ? "Con $1,$2"
 +      : $b =~ m{<Stop } ? 'Stop' : 'other';
 +  } @sent;
