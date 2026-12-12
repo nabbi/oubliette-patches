@@ -1,4 +1,4 @@
-From 46dffaa6e3addf6204d9bfded607e43183c265c4 Mon Sep 17 00:00:00 2001
+From 1dd35b71c351a06dc9c9c3e5ea78c04bea982021 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Fri, 11 Dec 2026 20:34:13 -0600
 Subject: [PATCH] feat: relative moves in the Tapo C520WS control, so Track
@@ -28,28 +28,39 @@ down) although a negative tilt still moves it down, so the module flips
 the tilt it reads. Without that, Min Tilt Range was on the wrong side:
 tilting down stopped short or never stopped at all.
 
+Min/Max Tilt Range also limit the Up and Down arrows. Toward a limit
+the arrow sends a RelativeMove that ends there (a Stop on release or
+after Auto Stop Timeout still ends it early), and a diagonal only pans.
+Moves away from a limit cost no GetStatus. A Min above the Max is
+ignored with a warning. The control server reads the ranges when it
+starts.
+
 Presets and the arrow buttons pause motion detection while the camera
 moves, unless the monitor has "Do motion detection during PTZ motion",
 as Dahua_RPC and Reolink_HTTP do. Detection resumes once the position
 stops changing, plus one second. Without this, going to a preset was
-seen as motion and Track Motion moved the camera away from it.
+seen as motion and Track Motion moved the camera away from it. The wait
+runs in a child process, so the control server takes the next command
+at once; a new hold ends a wait still pending.
 
 The module header now says how to set up Track Motion with it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 180 +++++++++++++++++-
- tests/perl/test_tapo_onvif_manual_hold.pl     | 112 +++++++++++
- tests/perl/test_tapo_onvif_relative_move.pl   | 152 +++++++++++++++
- 3 files changed, 441 insertions(+), 3 deletions(-)
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 322 ++++++++++++++++--
+ tests/perl/test_tapo_onvif_manual_hold.pl     | 166 +++++++++
+ tests/perl/test_tapo_onvif_relative_move.pl   | 152 +++++++++
+ tests/perl/test_tapo_onvif_tilt_limits.pl     | 126 +++++++
+ 4 files changed, 731 insertions(+), 35 deletions(-)
  create mode 100644 tests/perl/test_tapo_onvif_manual_hold.pl
  create mode 100644 tests/perl/test_tapo_onvif_relative_move.pl
+ create mode 100644 tests/perl/test_tapo_onvif_tilt_limits.pl
 
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-index ae274d14c..21514ed7c 100644
+index ae274d14c..9b7fe8ddc 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-@@ -102,9 +102,14 @@ my ( $controlUri, $scheme );
+@@ -102,9 +102,16 @@ my ( $controlUri, $scheme );
  # - Control Device: prof0 - this is dependant on camera. It maybe required to sniff the traffic using Wireshark to find this out. If left empty value of "000" will be used.
  # - Control Address: <scheme>://[<user>:<password>@]<ip_or_host_of_onvif_enabled_camera>[:port][control_uri]
  # - Auto Stop Timeout: 1.00 - how long shold the camera move for when move command is issued. Value of 1.00 means 1s.
@@ -61,21 +72,24 @@ index ae274d14c..21514ed7c 100644
 +#   Min/Max Pan Step and Tilt Step are a percentage of the camera's travel (default 10);
 +#   a step of 0 leaves that axis still, so Min/Max Tilt Step 0 tracks by pan only.
 +#   Min/Max Pan Range and Tilt Range, if set, keep tracking inside that part of the travel
-+#   (percent of the position range, -100 to 100; tilt -100 is fully down).
++#   (percent of the position range, -100 to 100; tilt -100 is fully down).  Min/Max Tilt
++#   Range also stop the Up/Down arrows there.  The control server reads them when it starts,
++#   so restart it (zmcontrol, or ZoneMinder) after changing them.
 +# - Track Delay: seconds motion detection stays paused after each tracking move
 +# - Return Location: Home|Preset 1 - where the camera goes after Return Delay without motion
  #
  # Absolute minimum required supported "Control Address" would be:
  #   - 192.168.1.199
-@@ -127,6 +132,7 @@ use ZoneMinder::Config qw(:all);
+@@ -127,6 +134,8 @@ use ZoneMinder::Config qw(:all);
  
  use Time::HiRes qw( usleep );
  use LWP::UserAgent;
 +use Scalar::Util qw(blessed);
++use POSIX qw(WNOHANG);
  use IO::Socket::SSL;
  
  my $profileToken;
-@@ -245,6 +251,7 @@ sub sendCmd {
+@@ -245,6 +254,7 @@ sub sendCmd {
    }
    
    if ( $res->is_success ) {
@@ -83,7 +97,7 @@ index ae274d14c..21514ed7c 100644
      Debug("Success sending PTZ command, :".$res->content);
      $result = !undef;
    } else {
-@@ -341,6 +348,7 @@ sub autoStop {
+@@ -341,6 +351,7 @@ sub autoStop {
      my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
      usleep($duration);
      $self->sendCmd($cmd, $msg_body, $content_type);
@@ -91,7 +105,7 @@ index ae274d14c..21514ed7c 100644
    }
  }
  
-@@ -422,6 +430,159 @@ sub moveRel {
+@@ -422,6 +433,258 @@ sub moveRel {
    $self->sendCmd($cmd, $msg_body, $content_type);
  }
  
@@ -99,12 +113,17 @@ index ae274d14c..21514ed7c 100644
 +# camera moves, unless the monitor has "Do motion detection during PTZ motion",
 +# so the move is not seen as motion and Track Motion does not chase it.
 +# Detection resumes once the camera has stopped (its position no longer
-+# changes, at most MANUAL_SETTLE_MAX seconds) plus MANUAL_HOLD seconds.
++# changes, at most MANUAL_SETTLE_MAX seconds) plus MANUAL_HOLD seconds.  That
++# wait runs in a child process: the control server handles one command at a
++# time, so waiting in it would hold up the next arrow, preset or Track Motion
++# move.  A new hold ends a wait still pending, so it cannot resume detection
++# in the middle of the next move.
 +use constant MANUAL_HOLD => 1;
 +use constant MANUAL_SETTLE_MAX => 10;
 +
 +sub _holdStart {
 +  my $self = shift;
++  $self->_holdCancel();
 +  my $mon = $self->{Monitor};
 +  return if !blessed($mon) or !$mon->can('suspendMotionDetection') or $mon->{ModectDuringPTZ};
 +  $mon->suspendMotionDetection();
@@ -115,15 +134,58 @@ index ae274d14c..21514ed7c 100644
 +  my $self = shift;
 +  return if !$self->{held};
 +  $self->{held} = 0;
-+  my @last = $self->_position();
-+  for (my $waited = 0; @last and $waited < MANUAL_SETTLE_MAX; $waited += 0.3) {
-+    usleep(300000);
-+    my @now = $self->_position();
-+    last if !@now or ($now[0] == $last[0] and $now[1] == $last[1]);
-+    @last = @now;
++  $self->_inBackground(sub {
++    my @last = $self->_position();
++    for (my $waited = 0; @last and $waited < MANUAL_SETTLE_MAX; $waited += 0.3) {
++      usleep(300000);
++      my @now = $self->_position();
++      last if !@now or ($now[0] == $last[0] and $now[1] == $last[1]);
++      @last = @now;
++    }
++    usleep(MANUAL_HOLD * 1000000);
++    $self->{Monitor}->resumeMotionDetection();
++  });
++}
++
++# Ends the wait of the last hold if it is still running.  A wait that already
++# finished is reaped here and not signalled.
++sub _holdCancel {
++  my $self = shift;
++  my $pid = delete $self->{hold_pid} or return;
++  return if waitpid($pid, WNOHANG) != 0;
++  kill('TERM', $pid);
++  waitpid($pid, 0);
++}
++
++# Runs $code in a child process; runs it here if fork fails.
++sub _inBackground {
++  my ($self, $code) = @_;
++  my $pid = fork();
++  if (!defined $pid) {
++    Warning("Could not start a process to wait for the camera to settle ($!), waiting here");
++    $code->();
++    return;
 +  }
-+  usleep(MANUAL_HOLD * 1000000);
-+  $self->{Monitor}->resumeMotionDetection();
++  if (!$pid) {
++    # zmcontrol's TERM handler only sets a flag; the child must die on TERM.
++    $SIG{TERM} = $SIG{INT} = 'DEFAULT';
++    # The database connection is the parent's: a log line written over it from
++    # here would garble the parent's next query.  Leave it to the parent; the
++    # logger opens a connection of its own if it needs one.
++    {
++      no warnings 'once';
++      if ($ZoneMinder::Database::dbh) {
++        $ZoneMinder::Database::dbh->{InactiveDestroy} = 1;
++        $ZoneMinder::Database::dbh = undef;
++      }
++    }
++    eval { $code->(); };
++    Error("Waiting for the camera to settle failed: $@") if $@;
++    eval { $ZoneMinder::Database::dbh->disconnect() if $ZoneMinder::Database::dbh; };
++    # Skip destructors: the sockets belong to the parent.
++    POSIX::_exit(0);
++  }
++  $self->{hold_pid} = $pid;
 +}
 +
 +# Relative moves by direction, sent by the Watch view on a control with
@@ -150,16 +212,29 @@ index ae274d14c..21514ed7c 100644
 +  return $step / 100;
 +}
 +
++# Min/Max <axis> Range as (min, max) in -1..1, each undef when not set.  A
++# Min above the Max is a mistake, so neither is used (and a warning logged).
++sub _ranges {
++  my $self = shift;
++  my $axis = shift;  # Pan or Tilt
++  my ($min, $max) = map {
++    my $v = $self->{$_.$axis.'Range'};
++    (defined($v) and $v =~ /^\s*-?\d+(?:\.\d+)?\s*$/) ? $v/100 : undef;
++  } qw(Min Max);
++  if (defined($min) and defined($max) and $min > $max) {
++    Warning("Min $axis Range is above Max $axis Range, so neither is used") if !$self->{range_warned}{$axis}++;
++    return (undef, undef);
++  }
++  return ($min, $max);
++}
++
 +# The limits of one axis as (min, max) in -1..1, or () when neither is set.
 +sub _relLimits {
 +  my $self = shift;
-+  my $axis = shift;  # Pan or Tilt
-+  my ($min, $max) = map { $self->{$_.$axis.'Range'} } qw(Min Max);
-+  my @set = grep { defined($_) and $_ =~ /^-?\d+(?:\.\d+)?$/ } ($min, $max);
-+  return () if !@set;
-+  $min = (defined($min) and $min =~ /^-?\d+(?:\.\d+)?$/) ? $min/100 : -1;
-+  $max = (defined($max) and $max =~ /^-?\d+(?:\.\d+)?$/) ? $max/100 : 1;
-+  return ($min, $max);
++  my $axis = shift;
++  my ($min, $max) = $self->_ranges($axis);
++  return () if !defined($min) and !defined($max);
++  return ($min // -1, $max // 1);
 +}
 +
 +# The camera's pan/tilt position (x, y) from GetStatus, or () if not readable,
@@ -221,6 +296,11 @@ index ae274d14c..21514ed7c 100644
 +    Debug('Relative move: nothing to move');
 +    return;
 +  }
++  $self->_sendRelative($dx, $dy);
++}
++
++sub _sendRelative {
++  my ($self, $dx, $dy) = @_;
 +  my $x = $dx ? sprintf('%.4f', $dx) : 0;
 +  my $y = $dy ? sprintf('%.4f', $dy) : 0;
 +  Debug("Relative move by $x, $y");
@@ -239,6 +319,39 @@ index ae274d14c..21514ed7c 100644
 +  $self->sendCmd($controlUri, $msg_body, $content_type);
 +}
 +
++# The arrow buttons, as a continuous move at velocity ($x, $y).  Toward a
++# Min/Max Tilt Range that is set, Up and Down become a relative move that ends
++# at the limit (a Stop, on release or after Auto Stop Timeout, still ends it
++# early) and the diagonals only pan: a continuous move cannot be told where to
++# stop.  Moves away from a limit, and pans, cost no GetStatus.
++sub _conMove {
++  my ($self, $x, $y) = @_;
++  if ($y) {
++    my ($min, $max) = $self->_ranges('Tilt');
++    my $edge = $y < 0 ? $min : $max;
++    if (defined $edge) {
++      my (undef, $py) = $self->_position();
++      if (!defined $py) {
++        Warning('Could not read the camera position, so it is not tilted toward the Tilt Range limit');
++        $y = 0;
++      } elsif ($x) {
++        $y = 0;
++      } else {
++        my $room = $edge - $py;
++        if ($y * $room > 0) {
++          $self->_sendRelative(0, $room);
++        } else {
++          Debug('Tilt at its range limit: nothing to move');
++        }
++        return;
++      }
++      return if !$x;
++    }
++  }
++  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
++  $self->sendCmd($controlUri, moveCamera('move', $x, $y), $content_type);
++}
++
 +sub moveRelUp        { Debug('Move Rel Up');         $_[0]->_relMove($_[1],  0,  1) }
 +sub moveRelDown      { Debug('Move Rel Down');       $_[0]->_relMove($_[1],  0, -1) }
 +sub moveRelLeft      { Debug('Move Rel Left');       $_[0]->_relMove($_[1], -1,  0) }
@@ -251,71 +364,111 @@ index ae274d14c..21514ed7c 100644
  sub moveCamera {
    my $type = shift;
    my $x = shift;
-@@ -460,6 +621,7 @@ sub moveConUp {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move", "0", "0.5");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+@@ -457,10 +720,8 @@ sub moveCamera {
+ sub moveConUp {
+   Debug('Move Up');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move", "0", "0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(0, 0.5);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
-@@ -471,6 +633,7 @@ sub moveConDown {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move", "0", "-0.5");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+ 
+@@ -468,10 +729,8 @@ sub moveConUp {
+ sub moveConDown {
+   Debug('Move Down');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move", "0", "-0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(0, -0.5);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
-@@ -482,6 +645,7 @@ sub moveConLeft {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move", "-0.49", "0");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+ 
+@@ -479,10 +738,8 @@ sub moveConDown {
+ sub moveConLeft {
+   Debug('Move Left');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move", "-0.49", "0");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(-0.49, 0);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
-@@ -493,6 +657,7 @@ sub moveConRight {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move","0.49","0");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+ 
+@@ -490,10 +747,8 @@ sub moveConLeft {
+ sub moveConRight {
+   Debug('Move Right');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","0.49","0");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(0.49, 0);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -543,6 +708,7 @@ sub moveConUpRight {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move","0.5","0.5");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+ 
+@@ -540,10 +795,8 @@ sub zoomStop {
+ sub moveConUpRight {
+   Debug('Move Diagonally Up Right');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","0.5","0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(0.5, 0.5);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -555,6 +721,7 @@ sub moveConDownRight {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move","0.5","-0.5");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+ 
+@@ -552,10 +805,8 @@ sub moveConUpRight {
+ sub moveConDownRight {
+   Debug('Move Diagonally Down Right');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","0.5","-0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(0.5, -0.5);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -567,6 +734,7 @@ sub moveConUpLeft {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move","-0.5","0.5");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+ 
+@@ -564,10 +815,8 @@ sub moveConDownRight {
+ sub moveConUpLeft {
+   Debug('Move Diagonally Up Left');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","-0.5","0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(-0.5, 0.5);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -579,6 +747,7 @@ sub moveConDownLeft {
-   my $cmd = $controlUri;
-   my $msg_body = moveCamera("move","-0.5","-0.5");
-   my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+ 
+@@ -576,10 +825,8 @@ sub moveConUpLeft {
+ sub moveConDownLeft {
+   Debug('Move Diagonally Down Left');
+   my $self = shift;
+-  my $cmd = $controlUri;
+-  my $msg_body = moveCamera("move","-0.5","-0.5");
+-  my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
+-  $self->sendCmd($cmd, $msg_body, $content_type);
 +  $self->_holdStart;
-   $self->sendCmd($cmd, $msg_body, $content_type);
++  $self->_conMove(-0.5, -0.5);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -598,6 +767,7 @@ sub moveStop {
+ 
+@@ -598,6 +845,7 @@ sub moveStop {
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
    $self->sendCmd($cmd, $msg_body, $content_type);
@@ -323,7 +476,7 @@ index ae274d14c..21514ed7c 100644
  }
  
  #Set Camera Preset
-@@ -634,7 +804,9 @@ sub presetGoto {
+@@ -634,7 +882,9 @@ sub presetGoto {
    </GotoPreset>
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoPreset"';
@@ -333,7 +486,7 @@ index ae274d14c..21514ed7c 100644
  }
  
  #Recall Camera Preset
-@@ -651,7 +823,9 @@ sub presetHome {
+@@ -651,7 +901,9 @@ sub presetHome {
    </GotoHomePosition>
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition"';
@@ -345,10 +498,10 @@ index ae274d14c..21514ed7c 100644
  #Horizontal Patrol
 diff --git a/tests/perl/test_tapo_onvif_manual_hold.pl b/tests/perl/test_tapo_onvif_manual_hold.pl
 new file mode 100644
-index 000000000..0c44a2161
+index 000000000..ceda1f72d
 --- /dev/null
 +++ b/tests/perl/test_tapo_onvif_manual_hold.pl
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,166 @@
 +#!/usr/bin/perl
 +#
 +# ZoneMinder::Control::TapoC520WS_ONVIF manual hold.
@@ -356,7 +509,9 @@ index 000000000..0c44a2161
 +# Presets and the arrow buttons pause motion detection while the camera moves
 +# (unless the monitor has ModectDuringPTZ), so Track Motion does not chase the
 +# move.  Detection resumes once the position stops changing, plus one second.
-+# Relative moves (Track Motion's own) are left to zmtrack.pl.
++# That wait runs in a child process, so the control server takes the next
++# command straight away; a new hold ends a pending wait.  Relative moves
++# (Track Motion's own) are left to zmtrack.pl.
 +#
 +# Run as: perl tests/perl/test_tapo_onvif_manual_hold.pl
 +#
@@ -389,10 +544,15 @@ index 000000000..0c44a2161
 +my @events;
 +my @positions;  # GetStatus answers, one per call; the last one repeats
 +my $slept = 0;
++my $real_sleep = 0;  # the background cases sleep for real
++my $resume_log = "/tmp/test_tapo_hold.$$.log";  # what a child process resumed
 +{
 +  package Test::Monitor;
 +  sub suspendMotionDetection { push @events, 'suspend' }
-+  sub resumeMotionDetection { push @events, 'resume' }
++  sub resumeMotionDetection {
++    push @events, 'resume';
++    if (open(my $fh, '>>', $resume_log)) { print $fh "resume\n"; close $fh; }
++  }
 +}
 +{
 +  no warnings 'redefine';
@@ -408,7 +568,19 @@ index 000000000..0c44a2161
 +    push @events, $action;
 +    return 1;
 +  };
-+  *ZoneMinder::Control::TapoC520WS_ONVIF::usleep = sub ($) { $slept += $_[0] };
++  *ZoneMinder::Control::TapoC520WS_ONVIF::usleep = sub ($) {
++    $slept += $_[0];
++    Time::HiRes::usleep($_[0]) if $real_sleep;
++  };
++}
++use Time::HiRes ();
++
++# The cases below check the order of events in one process: run the
++# background wait inline.
++my $background = \&ZoneMinder::Control::TapoC520WS_ONVIF::_inBackground;
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::TapoC520WS_ONVIF::_inBackground = sub { my ($self, $code) = @_; $code->(); };
 +}
 +
 +sub run {
@@ -458,6 +630,41 @@ index 000000000..0c44a2161
 +@events = ();
 +$plain->presetGoto({preset => 1});
 +check('no monitor object (zmcontrol direct mode): no hold', join(' ', @events), 'GotoPreset');
++
++# The real background wait.
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::TapoC520WS_ONVIF::_inBackground = $background;
++}
++sub resumed { open(my $fh, '<', $resume_log) or return 0; my @l = <$fh>; return scalar(@l); }
++$real_sleep = 1;
++@positions = ([0.5, 0]);
++unlink $resume_log;
++$c = bless {Monitor => bless({AutoStopTimeout => 0}, 'Test::Monitor')}, 'ZoneMinder::Control::TapoC520WS_ONVIF';
++@events = ();
++my $t0 = Time::HiRes::time();
++$c->presetGoto({preset => 1});
++my $took = Time::HiRes::time() - $t0;
++check('presetGoto returns without waiting for the camera to settle', $took < 0.5 ? 1 : 0, 1);
++my $pid = $c->{hold_pid} // 0;
++check('the wait runs in a child process', $pid > 0 ? 1 : 0, 1);
++waitpid($pid, 0) if $pid > 0;
++check('the child exits cleanly', $pid > 0 ? $? : -1, 0);
++check('the child resumes detection', resumed(), 1);
++
++unlink $resume_log;
++@events = ();
++$c->presetGoto({preset => 2});
++$pid = $c->{hold_pid} // 0;
++$c->moveConUp({});
++check('a new hold ends the pending wait first', ($pid > 0 and !kill(0, $pid)) ? 1 : 0, 1);
++check('the ended wait did not resume detection', resumed(), 0);
++check('the new hold suspends again', join(' ', @events), 'suspend GotoPreset suspend ContinuousMove');
++$c->moveStop({});
++$pid = $c->{hold_pid} // 0;
++waitpid($pid, 0) if $pid > 0;
++check('the release resumes once', resumed(), 1);
++unlink $resume_log;
 +
 +print "\n$passes passed, $failures failed\n";
 +exit($failures ? 1 : 0);
@@ -616,6 +823,138 @@ index 000000000..f12a48bd9
 +my $body = $sent[0] ? $sent[0][0] : '';
 +check('no zoom in the translation', ($body =~ m{<Translation>} && $body !~ m{<Zoom}) ? 1 : 0, 1);
 +check('no position space on a translation', ($body =~ m{<Translation>} && $body !~ m{PositionGenericSpace}) ? 1 : 0, 1);
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
+diff --git a/tests/perl/test_tapo_onvif_tilt_limits.pl b/tests/perl/test_tapo_onvif_tilt_limits.pl
+new file mode 100644
+index 000000000..7e32bfdba
+--- /dev/null
++++ b/tests/perl/test_tapo_onvif_tilt_limits.pl
+@@ -0,0 +1,126 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control::TapoC520WS_ONVIF tilt limits on the arrow buttons.
++#
++# Min/Max Tilt Range only cut Track Motion's relative moves short; the Up and
++# Down arrows (ContinuousMove) still went to the end of the travel.
++#
++# With a limit set, Up/Down become a RelativeMove that ends at the limit (a
++# Stop, on release or Auto Stop Timeout, still ends it early); the diagonals
++# toward a limit only pan.  Without a limit the arrows are unchanged.
++#
++# Run as: perl tests/perl/test_tapo_onvif_tilt_limits.pl
++#
++use strict;
++use warnings;
++use FindBin;
++use lib (($ENV{ZM_TEST_ROOT} // "$FindBin::Bin/../..") . '/scripts/ZoneMinder/lib');
++
++BEGIN {
++  if (!eval { require DateTime; 1 }) {
++    $INC{'DateTime.pm'} = 1;
++  }
++}
++
++use ZoneMinder::Control::TapoC520WS_ONVIF;
++
++my ($failures, $passes) = (0, 0);
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '') eq (defined $want ? $want : '')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n  got:  ".($got // '(undef)')."\n  want: ".($want // '(undef)')."\n";
++  }
++}
++
++my @sent;
++my $position;  # [x, y] of the stub camera, tilt -1 fully down; undef: GetStatus fails
++my @warnings;
++{
++  no warnings 'redefine';
++  *ZoneMinder::Control::TapoC520WS_ONVIF::sendCmd = sub {
++    my ($self, $cmd, $body, $type) = @_;
++    if ($body =~ /<GetStatus /) {
++      return 0 if !$position;
++      $self->{last_response} = '<tt:Position><tt:PanTilt x="'.$position->[0].'" y="'.(-$position->[1]).'"/></tt:Position>';  # tilt upside down, as the C520WS reports it
++      return 1;
++    }
++    push @sent, $body;
++    return 1;
++  };
++  *ZoneMinder::Control::TapoC520WS_ONVIF::Warning = sub { push @warnings, $_[0]; };
++}
++
++sub control { return bless {Monitor => {AutoStopTimeout => 0}, @_}, 'ZoneMinder::Control::TapoC520WS_ONVIF'; }
++
++# Sends one command, returns what reached the camera: "Rel x,y", "Con x,y", "nothing".
++sub run {
++  my ($command, %control) = @_;
++  @sent = ();
++  my $c = control(%control);
++  $c->$command({});
++  return 'nothing' if !@sent;
++  return join ' ', map {
++    my $b = $_;
++    $b =~ m{<RelativeMove .*?<PanTilt x="([^"]*)" y="([^"]*)"}s ? "Rel $1,$2"
++      : $b =~ m{<ContinuousMove .*?<PanTilt x="([^"]*)" y="([^"]*)"}s ? "Con $1,$2"
++      : $b =~ m{<Stop } ? 'Stop' : 'other';
++  } @sent;
++}
++
++my %floor = (MinTiltRange => -20);
++my %ceiling = (MaxTiltRange => 50);
++
++$position = [0.5, -0.125];
++check('no limit: Down arrow unchanged',           run('moveConDown'),                 'Con 0,-0.5');
++check('no limit: Down-Left arrow unchanged',      run('moveConDownLeft'),             'Con -0.5,-0.5');
++check('floor: Down arrow stops at Min Tilt Range', run('moveConDown', %floor),        'Rel 0,-0.0750');
++check('floor: Up arrow unchanged',                run('moveConUp', %floor),           'Con 0,0.5');
++check('floor: Down-Left only pans',               run('moveConDownLeft', %floor),     'Con -0.5,0');
++check('floor: Down-Right only pans',              run('moveConDownRight', %floor),    'Con 0.5,0');
++check('floor: Up-Left unchanged',                 run('moveConUpLeft', %floor),       'Con -0.5,0.5');
++check('ceiling: Up arrow stops at Max Tilt Range', run('moveConUp', %ceiling),        'Rel 0,0.6250');
++check('ceiling: Up-Right only pans',              run('moveConUpRight', %ceiling),    'Con 0.5,0');
++check('ceiling: Down arrow unchanged',            run('moveConDown', %ceiling),       'Con 0,-0.5');
++
++$position = [0.5, -0.2];
++check('at the floor: Down arrow does not move',   run('moveConDown', %floor),         'nothing');
++$position = [0.5, -0.3];
++check('below the floor: Down arrow does not move', run('moveConDown', %floor),        'nothing');
++check('below the floor: Up arrow still moves',    run('moveConUp', %floor),           'Con 0,0.5');
++
++$position = undef;
++@warnings = ();
++check('position unreadable: Down arrow does not tilt', run('moveConDown', %floor),    'nothing');
++check('position unreadable: a warning is logged', scalar(@warnings), 1);
++
++check('Left arrow unchanged',                      run('moveConLeft', %floor),         'Con -0.49,0');
++check('Right arrow unchanged',                     run('moveConRight', %floor),        'Con 0.49,0');
++check('Min above Max: no limit',
++  run('moveConDown', MinTiltRange => 50, MaxTiltRange => -50), 'Con 0,-0.5');
++@warnings = ();
++run('moveConDown', MinTiltRange => 50, MaxTiltRange => -50);
++check('Min above Max: a warning is logged', scalar(@warnings), 1);
++check('Min above Max: Track Motion not limited either',
++  run('moveRelDown', MinTiltRange => 50, MaxTiltRange => -50), 'Rel 0,-0.1000');
++
++# The user's C520WS at its floor: Min Tilt Range 1, camera at the view it was
++# set from (GetStatus y=-0.015625, so tilt +0.015625).
++$position = [0.476190, 0.015625];
++check('C520WS just above Min Tilt Range 1: Down arrow moves only to the floor',
++  run('moveConDown', MinTiltRange => 1), 'Rel 0,-0.0056');
++$position = [0.476190, 0.5];
++check('C520WS above Min Tilt Range 1: Down arrow stops at the floor',
++  run('moveConDown', MinTiltRange => 1), 'Rel 0,-0.4900');
++$position = [0.476190, -1];
++check('C520WS fully down, Min Tilt Range 1: Down arrow does not move',
++  run('moveConDown', MinTiltRange => 1), 'nothing');
++
++check('Auto Stop Timeout still stops the move',
++  run('moveConLeft', Monitor => {AutoStopTimeout => 1}), 'Con -0.49,0 Stop');
 +
 +print "\n$passes passed, $failures failed\n";
 +exit($failures ? 1 : 0);
