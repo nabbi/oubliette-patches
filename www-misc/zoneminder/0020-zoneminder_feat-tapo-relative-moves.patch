@@ -1,4 +1,4 @@
-From 2d14ffa42f9a6a4908b29ddcca93e1334f274c54 Mon Sep 17 00:00:00 2001
+From 46dffaa6e3addf6204d9bfded607e43183c265c4 Mon Sep 17 00:00:00 2001
 From: Nic Boet <nic@boet.cc>
 Date: Fri, 11 Dec 2026 20:34:13 -0600
 Subject: [PATCH] feat: relative moves in the Tapo C520WS control, so Track
@@ -23,6 +23,11 @@ cuts the move short at the limit; an axis with a limit is not moved
 when the position cannot be read. On a C520WS, tracking otherwise kept
 tilting towards motion low in the picture until it faced the ground.
 
+The C520WS reports tilt upside down in GetStatus (y=1.0 when fully
+down) although a negative tilt still moves it down, so the module flips
+the tilt it reads. Without that, Min Tilt Range was on the wrong side:
+tilting down stopped short or never stopped at all.
+
 Presets and the arrow buttons pause motion detection while the camera
 moves, unless the monitor has "Do motion detection during PTZ motion",
 as Dahua_RPC and Reolink_HTTP do. Detection resumes once the position
@@ -33,15 +38,15 @@ The module header now says how to set up Track Motion with it.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 178 +++++++++++++++++-
+ .../ZoneMinder/Control/TapoC520WS_ONVIF.pm    | 180 +++++++++++++++++-
  tests/perl/test_tapo_onvif_manual_hold.pl     | 112 +++++++++++
- tests/perl/test_tapo_onvif_relative_move.pl   | 141 ++++++++++++++
- 3 files changed, 428 insertions(+), 3 deletions(-)
+ tests/perl/test_tapo_onvif_relative_move.pl   | 152 +++++++++++++++
+ 3 files changed, 441 insertions(+), 3 deletions(-)
  create mode 100644 tests/perl/test_tapo_onvif_manual_hold.pl
  create mode 100644 tests/perl/test_tapo_onvif_relative_move.pl
 
 diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
-index ae274d14c..6b774a8ee 100644
+index ae274d14c..21514ed7c 100644
 --- a/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 +++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/TapoC520WS_ONVIF.pm
 @@ -102,9 +102,14 @@ my ( $controlUri, $scheme );
@@ -86,7 +91,7 @@ index ae274d14c..6b774a8ee 100644
    }
  }
  
-@@ -422,6 +430,157 @@ sub moveRel {
+@@ -422,6 +430,159 @@ sub moveRel {
    $self->sendCmd($cmd, $msg_body, $content_type);
  }
  
@@ -157,7 +162,9 @@ index ae274d14c..6b774a8ee 100644
 +  return ($min, $max);
 +}
 +
-+# The camera's pan/tilt position (x, y) from GetStatus, or () if not readable.
++# The camera's pan/tilt position (x, y) from GetStatus, or () if not readable,
++# with tilt -1 fully down.  The C520WS reports tilt upside down (y=1 when fully
++# down) although its moves are not: a negative tilt moves down.
 +sub _position {
 +  my $self = shift;
 +  my $msg_body = '
@@ -174,7 +181,7 @@ index ae274d14c..6b774a8ee 100644
 +  my ($x) = $attrs =~ /\bx="(-?[\d.]+(?:[eE][-+]?\d+)?)"/;
 +  my ($y) = $attrs =~ /\by="(-?[\d.]+(?:[eE][-+]?\d+)?)"/;
 +  return () if !defined($x) or !defined($y);
-+  return ($x, $y);
++  return ($x, -$y);
 +}
 +
 +# Cuts a move of $delta from $pos short at the limits; never moves further out.
@@ -244,7 +251,7 @@ index ae274d14c..6b774a8ee 100644
  sub moveCamera {
    my $type = shift;
    my $x = shift;
-@@ -460,6 +619,7 @@ sub moveConUp {
+@@ -460,6 +621,7 @@ sub moveConUp {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move", "0", "0.5");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -252,7 +259,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
-@@ -471,6 +631,7 @@ sub moveConDown {
+@@ -471,6 +633,7 @@ sub moveConDown {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move", "0", "-0.5");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -260,7 +267,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
-@@ -482,6 +643,7 @@ sub moveConLeft {
+@@ -482,6 +645,7 @@ sub moveConLeft {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move", "-0.49", "0");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -268,7 +275,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout}, 0);
  }
-@@ -493,6 +655,7 @@ sub moveConRight {
+@@ -493,6 +657,7 @@ sub moveConRight {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move","0.49","0");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -276,7 +283,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -543,6 +706,7 @@ sub moveConUpRight {
+@@ -543,6 +708,7 @@ sub moveConUpRight {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move","0.5","0.5");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -284,7 +291,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -555,6 +719,7 @@ sub moveConDownRight {
+@@ -555,6 +721,7 @@ sub moveConDownRight {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move","0.5","-0.5");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -292,7 +299,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -567,6 +732,7 @@ sub moveConUpLeft {
+@@ -567,6 +734,7 @@ sub moveConUpLeft {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move","-0.5","0.5");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -300,7 +307,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -579,6 +745,7 @@ sub moveConDownLeft {
+@@ -579,6 +747,7 @@ sub moveConDownLeft {
    my $cmd = $controlUri;
    my $msg_body = moveCamera("move","-0.5","-0.5");
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove"';
@@ -308,7 +315,7 @@ index ae274d14c..6b774a8ee 100644
    $self->sendCmd($cmd, $msg_body, $content_type);
    $self->autoStop($self->{Monitor}->{AutoStopTimeout},0);
  }
-@@ -598,6 +765,7 @@ sub moveStop {
+@@ -598,6 +767,7 @@ sub moveStop {
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/Stop"';
    $self->sendCmd($cmd, $msg_body, $content_type);
@@ -316,7 +323,7 @@ index ae274d14c..6b774a8ee 100644
  }
  
  #Set Camera Preset
-@@ -634,7 +802,9 @@ sub presetGoto {
+@@ -634,7 +804,9 @@ sub presetGoto {
    </GotoPreset>
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoPreset"';
@@ -326,7 +333,7 @@ index ae274d14c..6b774a8ee 100644
  }
  
  #Recall Camera Preset
-@@ -651,7 +821,9 @@ sub presetHome {
+@@ -651,7 +823,9 @@ sub presetHome {
    </GotoHomePosition>
  </s:Body>';
    my $content_type = 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition"';
@@ -456,10 +463,10 @@ index 000000000..0c44a2161
 +exit($failures ? 1 : 0);
 diff --git a/tests/perl/test_tapo_onvif_relative_move.pl b/tests/perl/test_tapo_onvif_relative_move.pl
 new file mode 100644
-index 000000000..4c4aa892e
+index 000000000..f12a48bd9
 --- /dev/null
 +++ b/tests/perl/test_tapo_onvif_relative_move.pl
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,152 @@
 +#!/usr/bin/perl
 +#
 +# ZoneMinder::Control::TapoC520WS_ONVIF relative moves by direction.
@@ -503,7 +510,7 @@ index 000000000..4c4aa892e
 +}
 +
 +my @sent;
-+my $position;  # [x, y] the stub camera reports to GetStatus; undef: GetStatus fails
++my $position;  # [x, y] of the stub camera, tilt -1 fully down; undef: GetStatus fails
 +my @warnings;
 +{
 +  no warnings 'redefine';
@@ -513,7 +520,7 @@ index 000000000..4c4aa892e
 +      return 0 if !$position;
 +      $self->{last_response} = '<env:Envelope><env:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position>'
 +        .'<tt:PanTilt space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace" '
-+        .'x="'.$position->[0].'" y="'.$position->[1].'"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></env:Body></env:Envelope>';
++        .'x="'.$position->[0].'" y="'.(-$position->[1]).'"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></env:Body></env:Envelope>';
 +      return 1;
 +    }
 +    push @sent, [$body, $type];
@@ -561,7 +568,8 @@ index 000000000..4c4aa892e
 +check('a non-numeric step moves 10%', rel('moveRelDown', {tiltstep => '1"/><x'}), '0,-0.1000');
 +
 +# Range limits, in percent of the position range.  The stub camera is at
-+# pan 0.5, tilt -0.125 (one of the user's C520WS positions, rounded).
++# pan 0.5, tilt -0.125 (one of the user's C520WS positions, rounded).  Like the
++# C520WS, it reports tilt upside down in GetStatus (y=1 fully down).
 +$position = [0.5, -0.125];
 +my %floor = (MinTiltRange => -20);
 +check('no limit: no GetStatus, full step',
@@ -585,6 +593,16 @@ index 000000000..4c4aa892e
 +  rel('moveRelRight', {panstep => 20}, MaxPanRange => 95), '0.0500,0');
 +check('a tilt limit does not limit pan',
 +  rel('moveRelRight', {panstep => 20}, %floor), '0.2000,0');
++# The user's C520WS, fully down: GetStatus said x=0.476190 y=1.000000.
++$position = [0.476190, -1];
++check('C520WS fully down: a tilt down at Min Tilt Range does not move',
++  rel('moveRelDown', {tiltstep => 10}, %floor), 'nothing sent');
++check('C520WS fully down: a tilt up moves',
++  rel('moveRelUp', {tiltstep => 10}, %floor), '0,0.1000');
++# Another reading, y=-0.406250: tilted up, so far above a floor of -20.
++$position = [0.476190, 0.40625];
++check('C520WS tilted up: a tilt down moves the full step',
++  rel('moveRelDown', {tiltstep => 10}, %floor), '0,-0.1000');
 +$position = undef;
 +@warnings = ();
 +check('position unreadable: the limited axis does not move',
