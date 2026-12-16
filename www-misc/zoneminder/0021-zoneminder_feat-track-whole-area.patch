@@ -1,0 +1,122 @@
+From 02be277fca9c817d50d1a1ad383131939691e44b Mon Sep 17 00:00:00 2001
+From: Nic Boet <nic@boet.cc>
+Date: Wed, 16 Dec 2026 17:35:06 -0600
+Subject: [PATCH] feat: alarm centre can span the whole alarmed area
+ (ZM_TRACK_WHOLE_AREA)
+
+With the Blobs check method the alarm centre that Track Motion turns
+towards is the middle of the zone's largest blob, while the alarm box
+spans every blob. After each move zmtrack.pl resumes detection and zmc
+resets the reference image with the object in it. In the comparisons
+that follow, the object's changes break into pieces, and the largest
+is often the strip of background the object uncovered: the camera
+turns towards the object's trailing edge.
+
+With the new ZM_TRACK_WHOLE_AREA option (off by default) the centre is
+the middle of the alarm box, every blob that passed the zone's blob
+filters. The other check methods already work this way. Another moving
+object in the same zone pulls the centre towards it.
+
+A unit test covers both: two blobs, the centre on the larger one, or in
+the middle of both with the option on.
+---
+ .../lib/ZoneMinder/ConfigData.pm.in           | 21 +++++++++++
+ src/zm_zone.cpp                               |  6 ++++
+ tests/zm_zone_alarm_box.cpp                   | 35 +++++++++++++++++++
+ 3 files changed, 62 insertions(+)
+
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in b/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in
+index 89dc183c2..4ef84ad7f 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in
++++ b/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in
+@@ -2824,6 +2824,27 @@ our @options = (
+     type        => $types{boolean},
+     category    => 'system',
+   },
++  {
++    name        => 'ZM_TRACK_WHOLE_AREA',
++    default     => '0',
++    description => 'Put the alarm centre in the middle of the whole alarmed area',
++    help        => q`
++      With the Blobs alarm check method the alarm centre that Track
++      Motion turns towards is the middle of the zone's largest blob.
++      After each move the reference image is reset with the object in
++      it, and in the next comparisons the object's changes break into
++      pieces: the largest is often the strip of background the object
++      has uncovered, and the camera turns towards the object's
++      trailing edge. With this option the centre is the middle of
++      every blob that passed the zone's blob filters. Another moving
++      object in the same zone then pulls the centre towards it. The
++      capture daemons read this option when they start: restart
++      ZoneMinder after changing it.
++      `,
++    requires    => [ { name=>'ZM_OPT_CONTROL', value=>'1' } ],
++    type        => $types{boolean},
++    category    => 'system',
++  },
+   {
+     name        => 'ZM_OPT_TRIGGERS',
+     default     => '0',
+diff --git a/src/zm_zone.cpp b/src/zm_zone.cpp
+index b4b44dacf..9b47d49de 100644
+--- a/src/zm_zone.cpp
++++ b/src/zm_zone.cpp
+@@ -837,6 +837,12 @@ bool Zone::CheckAlarms(const Image *delta_image) {
+           if (alarm_hi_y < bs->hi_y) alarm_hi_y = bs->hi_y;
+         } // end if bs->count
+       } // end for i < WHITE
++      if (config.track_whole_area) {
++        // The middle of every blob, not of the largest: right after a
++        // reference reset a moving object's changes break into pieces.
++        alarm_mid_x = int((alarm_hi_x+alarm_lo_x+1)/2);
++        alarm_mid_y = int((alarm_hi_y+alarm_lo_y+1)/2);
++      }
+     } else {
+       alarm_mid_x = int((alarm_hi_x+alarm_lo_x+1)/2);
+       alarm_mid_y = int((alarm_hi_y+alarm_lo_y+1)/2);
+diff --git a/tests/zm_zone_alarm_box.cpp b/tests/zm_zone_alarm_box.cpp
+index c7695bf7a..a0fdbc4c5 100644
+--- a/tests/zm_zone_alarm_box.cpp
++++ b/tests/zm_zone_alarm_box.cpp
+@@ -68,3 +68,38 @@ TEST_CASE("Zone: alarmed and filtered pixel zones report the alarm box", "[Zone]
+     }
+   }
+ }
++
++// Blobs: the centre is the middle of the largest blob, or of every blob with
++// ZM_TRACK_WHOLE_AREA (after a reference reset a moving object's changes break
++// into pieces, and the largest is often the strip it uncovered).
++TEST_CASE("Zone: blob centre is the largest blob's, or the whole area's", "[Zone]") {
++  if (!config.font_file_location) config.font_file_location = "";
++  if (!config.event_close_mode) config.event_close_mode = "idle";
++  auto monitor = std::static_pointer_cast<Monitor>(std::make_shared<TestMonitor>(64, 48));
++  Polygon polygon(std::vector<Vector2>{Vector2(0, 0), Vector2(63, 0), Vector2(63, 47), Vector2(0, 47)});
++
++  Image delta(64, 48, ZM_COLOUR_GRAY8, ZM_SUBPIX_ORDER_NONE);
++  for (unsigned int y = 0; y < 48; y++)
++    for (unsigned int x = 0; x < 64; x++)
++      *delta.Buffer(x, y) = 0;
++  for (unsigned int y = 20; y < 24; y++) {
++    for (unsigned int x = 10; x < 18; x++)
++      *delta.Buffer(x, y) = 255;  // 8x4, the largest blob
++    for (unsigned int x = 40; x < 44; x++)
++      *delta.Buffer(x, y) = 255;  // 4x4
++  }
++
++  const bool was = config.track_whole_area;
++  for (bool whole : {false, true}) {
++    CAPTURE(whole);
++    config.track_whole_area = whole;
++    Zone zone(monitor, 1, "z", Zone::ACTIVE, polygon, 0, Zone::BLOBS,
++              15, 0, 1, 0, Vector2(3, 3), 1, 0, 1, 0, 0, 0);
++    REQUIRE(zone.CheckAlarms(&delta));
++    REQUIRE(zone.GetStats().alarm_blobs_ == 2);
++    REQUIRE(zone.GetStats().alarm_box_.Lo() == Vector2(10, 20));
++    REQUIRE(zone.GetStats().alarm_box_.Hi() == Vector2(43, 23));
++    REQUIRE(zone.GetAlarmCentre() == (whole ? Vector2(27, 22) : Vector2(14, 22)));
++  }
++  config.track_whole_area = was;
++}
+-- 
+2.56.1
+
