@@ -2,7 +2,8 @@
 
 Each patch is one ZoneMinder pull request that upstream has not merged yet,
 squashed into a single diff. The first lines of each file give the PR number
-and the head commit it was taken from.
+and the head commit it was taken from. A patch marked "none yet" is a local
+fix with no pull request; its first lines name the commit instead.
 
 | Patch | PR | What it changes |
 |---|---|---|
@@ -16,6 +17,7 @@ and the head commit it was taken from.
 | 0037 | [#9168](https://github.com/ZoneMinder/zoneminder/pull/9168) | Saving or deleting an AI model, dataset or class writes an audit log line |
 | 0038 | [#9170](https://github.com/ZoneMinder/zoneminder/pull/9170) | The monitor probe follows redirects only to the camera's own host |
 | 0039 | [#9123](https://github.com/ZoneMinder/zoneminder/pull/9123) | go2rtc guide: a go2rtc setup whose API can't run commands, an Apache authorizer (`misc/go2rtc-authz.php`), and an example unit that doesn't run as root |
+| 0040 | none yet | Montage: a single monitor in fullscreen keeps its aspect ratio and fits the screen (it was squashed or cut off on screens wider than the camera), and its tile goes back to its size afterwards |
 
 ## Which builds
 
