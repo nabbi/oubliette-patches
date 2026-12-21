@@ -1,0 +1,1260 @@
+ZoneMinder PR #9156: feat: camera control follows the monitor's Verify TLS setting
+https://github.com/ZoneMinder/zoneminder/pull/9156
+PR head 78b5d6874, 4 commit(s) squashed into one diff.
+Leaves out version.txt and db/zm_update-1.39.63.sql (see README.md).
+
+diff --git a/db/zm_create.sql.in b/db/zm_create.sql.in
+index d5a6693..bc3fb68 100644
+--- a/db/zm_create.sql.in
++++ b/db/zm_create.sql.in
+@@ -708,6 +708,7 @@ CREATE TABLE `Monitors` (
+   `Options` varchar(255),
+   `User` varchar(64),
+   `Pass` varchar(64),
++  `VerifyTLS` tinyint(1) unsigned NOT NULL default '0',
+   `Width` smallint(5) unsigned NOT NULL default '0',
+   `Height` smallint(5) unsigned NOT NULL default '0',
+   `Colours` tinyint(3) unsigned NOT NULL default '1',
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in b/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in
+index 4c9a3f0..a1ac000 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in
++++ b/scripts/ZoneMinder/lib/ZoneMinder/ConfigData.pm.in
+@@ -484,6 +484,22 @@ our @options = (
+     type        => $types{string},
+     category    => 'system',
+   },
++  {
++    name        => 'ZM_RTSP2WEB_VERIFY_TLS',
++    default     => '0',
++    description => 'Require a trusted TLS certificate from RTSP2Web',
++    help        => q`When ZM_RTSP2WEB_PATH is an https URL, ZoneMinder checks
++      the certificate RTSP2Web presents. With this option off, a request
++      that fails the check is sent again without it, so that RTSP2Web
++      behind a self-signed certificate keeps working. Those requests
++      carry the RTSP2Web login and the cameras' RTSP
++      credentials. Turn this on when the certificate is trusted by
++      this server: ZoneMinder then refuses to talk to RTSP2Web if the
++      check fails.
++      `,
++    type        => $types{boolean},
++    category    => 'system',
++  },
+   {
+     name        => 'ZM_GO2RTC_PATH',
+     default     => '',
+@@ -499,6 +515,22 @@ our @options = (
+     type        => $types{string},
+     category    => 'system',
+   },
++  {
++    name        => 'ZM_GO2RTC_VERIFY_TLS',
++    default     => '0',
++    description => 'Require a trusted TLS certificate from go2rtc',
++    help        => q`When ZM_GO2RTC_PATH is an https URL, ZoneMinder checks
++      the certificate go2rtc presents. With this option off, a request
++      that fails the check is sent again without it, so that go2rtc
++      behind a self-signed certificate keeps working. Those requests
++      carry the go2rtc login and the cameras' RTSP
++      credentials. Turn this on when the certificate is trusted by
++      this server: ZoneMinder then refuses to talk to go2rtc if the
++      check fails.
++      `,
++    type        => $types{boolean},
++    category    => 'system',
++  },
+   {
+     name        => 'ZM_JANUS_SECRET',
+     default     => '',
+@@ -522,6 +554,22 @@ our @options = (
+     type        => $types{string},
+     category    => 'system',
+   },
++  {
++    name        => 'ZM_JANUS_VERIFY_TLS',
++    default     => '0',
++    description => 'Require a trusted TLS certificate from Janus',
++    help        => q`When ZM_JANUS_PATH is an https URL, ZoneMinder checks
++      the certificate Janus presents. With this option off, a request
++      that fails the check is sent again without it, so that Janus
++      behind a self-signed certificate keeps working. Those requests
++      carry ZM_JANUS_SECRET and the cameras' RTSP
++      credentials. Turn this on when the certificate is trusted by
++      this server: ZoneMinder then refuses to talk to Janus if the
++      check fails.
++      `,
++    type        => $types{boolean},
++    category    => 'system',
++  },
+   {
+     name        => 'ZM_ENABLE_CSRF_MAGIC',
+     default     => '1',
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control.pm
+index 66660fe..c8dd7ab 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control.pm
+@@ -354,6 +354,27 @@ sub fullUrl {
+   return $base.'/'.$url;
+ }
+ 
++# Whether the monitor asks for the camera's TLS certificate to be checked
++# (Monitors.VerifyTLS). False without a monitor, as when a module probes.
++sub verifyTLS {
++  my $self = shift;
++  return ($self->{Monitor} and $self->{Monitor}->{VerifyTLS}) ? 1 : 0;
++}
++
++# Whether a request that failed with $status_line failed on the camera's TLS
++# certificate and may be sent again without the check. Cameras usually ship a
++# self-signed certificate, so it may, unless Verify TLS is on for the monitor:
++# the retry would carry the camera's credentials.
++sub tlsRetryAllowed {
++  my ($self, $status_line) = @_;
++  return 0 if !defined($status_line) or $status_line !~ /SSL|certificate|verify/i;
++  if ($self->verifyTLS()) {
++    Error('SSL certificate verification failed ('.$status_line.'), not retrying without verification because Verify TLS is on for monitor '.$self->{Monitor}->{Id});
++    return 0;
++  }
++  return 1;
++}
++
+ # Uses LWP get command and adds debugging
+ # if $$self{BaseURL} is defined then it will be prepended
+ sub get {
+@@ -366,7 +387,7 @@ sub get {
+   $url = $self->fullUrl($url);
+   my $response = $self->{ua}->get($url);
+ 
+-  if (!$response->is_success && !$self->{ssl_verify_disabled} && $response->status_line =~ /SSL|certificate|verify/i) {
++  if (!$response->is_success && !$self->{ssl_verify_disabled} && $self->tlsRetryAllowed($response->status_line)) {
+     Warning('SSL certificate verification failed (' . $response->status_line . '), retrying without verification');
+     $self->{ua}->ssl_opts(
+       verify_hostname => 0,
+@@ -412,7 +433,7 @@ sub put {
+ 
+   my $res = $self->{ua}->request($req);
+ 
+-  if (!$res->is_success && !$self->{ssl_verify_disabled} && $res->status_line =~ /SSL|certificate|verify/i) {
++  if (!$res->is_success && !$self->{ssl_verify_disabled} && $self->tlsRetryAllowed($res->status_line)) {
+     Warning('SSL certificate verification failed (' . $res->status_line . '), retrying without verification');
+     $self->{ua}->ssl_opts(
+       verify_hostname => 0,
+@@ -460,7 +481,7 @@ sub post {
+ 
+   my $res = $self->{ua}->request($req);
+ 
+-  if (!$res->is_success && !$self->{ssl_verify_disabled} && $res->status_line =~ /SSL|certificate|verify/i) {
++  if (!$res->is_success && !$self->{ssl_verify_disabled} && $self->tlsRetryAllowed($res->status_line)) {
+     Warning('SSL certificate verification failed (' . $res->status_line . '), retrying without verification');
+     $self->{ua}->ssl_opts(
+       verify_hostname => 0,
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/Dahua.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/Dahua.pm
+index 77c0872..ae9a330 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/Dahua.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/Dahua.pm
+@@ -107,7 +107,7 @@ sub open
+     my $res = $self->{ua}->request($req);
+ 
+     # If SSL verification failed, retry without verification
+-    if (!$res->is_success && $self->{ssl_verified} && $res->status_line =~ /SSL|certificate|verify/i) {
++    if (!$res->is_success && $self->{ssl_verified} && $self->tlsRetryAllowed($res->status_line)) {
+         Warning("SSL certificate verification failed for $url (" . $res->status_line . "), retrying without verification");
+         $self->{ua}->ssl_opts(
+           verify_hostname => 0,
+@@ -194,7 +194,7 @@ sub _sendGetRequest {
+     my $res = $self->{ua}->request($req);
+ 
+     # If SSL verification failed, retry without verification
+-    if (!$res->is_success && $self->{ssl_verified} && $res->status_line =~ /SSL|certificate|verify/i) {
++    if (!$res->is_success && $self->{ssl_verified} && $self->tlsRetryAllowed($res->status_line)) {
+         Warning("SSL certificate verification failed for $url (" . $res->status_line . "), retrying without verification");
+         $self->{ua}->ssl_opts(
+           verify_hostname => 0,
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/Grandstream.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/Grandstream.pm
+index 131f19d..9a88dd3 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/Grandstream.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/Grandstream.pm
+@@ -109,7 +109,7 @@ sub open {
+   use LWP::UserAgent;
+   $self->{ua} = LWP::UserAgent->new(timeout => HTTP_TIMEOUT);
+   $self->{ua}->agent('ZoneMinder Control Agent/'.ZoneMinder::Base::ZM_VERSION);
+-  $self->{ua}->ssl_opts(verify_hostname => 0, SSL_verify_mode => 0x00);
++  $self->{ua}->ssl_opts(verify_hostname => 0, SSL_verify_mode => 0x00) unless $self->verifyTLS();
+   $self->{ua}->cookie_jar( {} );
+ 
+   # Use the shared URI-based parser (Control.pm) instead of a hand-rolled regex.
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+index 991d8ba..2446c49 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/ONVIF.pm
+@@ -391,7 +391,7 @@ sub sendCmd {
+ 
+   # SSL fallback: on certificate errors, retry without verification
+   if (!$res->is_success && $$self{ssl_verified}
+-      && $res->status_line =~ /SSL|certificate|verify/i) {
++      && $self->tlsRetryAllowed($res->status_line)) {
+     Warning("SSL verification failed for $url ("
+       . $res->status_line . '), retrying without verification');
+     $self->{ua}->ssl_opts(
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Control/Reolink_HTTP.pm b/scripts/ZoneMinder/lib/ZoneMinder/Control/Reolink_HTTP.pm
+index 497fd28..da6a8cf 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Control/Reolink_HTTP.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Control/Reolink_HTTP.pm
+@@ -87,7 +87,7 @@ sub open {
+   $$self{password} = '' unless $$self{password};
+   $$self{port} = 80 unless $$self{port};
+   $$self{protocol} = ($$self{uri} and $$self{uri}->scheme eq 'https') ? 'https' : 'http';
+-  if ($$self{protocol} eq 'https') {
++  if ($$self{protocol} eq 'https' and !$self->verifyTLS()) {
+     # Cameras use a self-signed certificate
+     $self->{ua}->ssl_opts(verify_hostname => 0, SSL_verify_mode => 0x00);
+   }
+@@ -165,7 +165,7 @@ sub login {
+       $$self{port} = $redirect_uri->port if $redirect_uri->port;
+ 
+       # Disable SSL certificate verification for self-signed camera certs
+-      if ($$self{protocol} eq 'https') {
++      if ($$self{protocol} eq 'https' and !$self->verifyTLS()) {
+         $self->{ua}->ssl_opts(verify_hostname => 0, SSL_verify_mode => 0x00);
+       }
+ 
+diff --git a/scripts/ZoneMinder/lib/ZoneMinder/Monitor.pm b/scripts/ZoneMinder/lib/ZoneMinder/Monitor.pm
+index 02d17d7..5111037 100644
+--- a/scripts/ZoneMinder/lib/ZoneMinder/Monitor.pm
++++ b/scripts/ZoneMinder/lib/ZoneMinder/Monitor.pm
+@@ -97,6 +97,7 @@ $serial = $primary_key = 'Id';
+   Options
+   User
+   Pass
++  VerifyTLS
+   Width
+   Height
+   Colours
+@@ -223,6 +224,7 @@ $fields{model} = undef;
+     Options =>  undef,
+     User  =>  undef,
+     Pass  =>  undef,
++    VerifyTLS => 0,
+     Width => 0,
+     Height => 0,
+     Colours => 4,
+diff --git a/src/zm_monitor.cpp b/src/zm_monitor.cpp
+index 4aef95a..10d20f3 100644
+--- a/src/zm_monitor.cpp
++++ b/src/zm_monitor.cpp
+@@ -177,6 +177,24 @@ std::string TriggerState_Strings[] = {
+   "Cancel", "On", "Off"
+ };
+ 
++#if HAVE_LIBCURL
++bool zm_curl_retry_unverified(CURLcode res, bool verify_tls, const char *server, const char *option,
++                              const std::string &endpoint) {
++  if (res != CURLE_SSL_CACERT && res != CURLE_SSL_PEER_CERTIFICATE && res != CURLE_SSL_CACERT_BADFILE &&
++      res != CURLE_SSL_CERTPROBLEM && res != CURLE_PEER_FAILED_VERIFICATION) {
++    return false;
++  }
++  if (verify_tls) {
++    Error("%s: SSL certificate verification failed for %s (%s), not retrying without verification because %s is on",
++          server, url_for_log(endpoint).c_str(), curl_easy_strerror(res), option);
++    return false;
++  }
++  Warning("%s: SSL certificate verification failed for %s (%s), retrying without verification",
++          server, url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  return true;
++}
++#endif  // HAVE_LIBCURL
++
+ Monitor::Monitor() :
+   id(0),
+   name(""),
+diff --git a/src/zm_monitor.h b/src/zm_monitor.h
+index 13e2bfc..f3a5d0f 100644
+--- a/src/zm_monitor.h
++++ b/src/zm_monitor.h
+@@ -52,6 +52,14 @@ inline void zm_curl_set_timeouts(CURL *curl) {
+   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+ }
++
++// Whether a request to a streaming server (Janus, go2rtc, RTSP2Web) that failed
++// on the server's TLS certificate is sent again without the check. With the
++// server's ZM_*_VERIFY_TLS option off (the default) it is: these servers often
++// run behind a self-signed certificate. With it on it is not: the requests
++// carry the server's secret and the cameras' RTSP credentials.
++bool zm_curl_retry_unverified(CURLcode res, bool verify_tls, const char *server, const char *option,
++                              const std::string &endpoint);
+ #endif  // HAVE_LIBCURL
+ 
+ #include "zm_monitor_onvif.h"
+@@ -514,6 +522,9 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
+ 
+    public:
+     explicit RTSP2WebManager(Monitor *parent_);
++    static bool retry_unverified(CURLcode res, const std::string &endpoint) {
++      return zm_curl_retry_unverified(res, config.rtsp2web_verify_tls, "RTSP2Web", "ZM_RTSP2WEB_VERIFY_TLS", endpoint);
++    }
+     ~RTSP2WebManager();
+     void load_from_monitor();
+     int add_to_RTSP2Web();
+@@ -556,6 +567,9 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
+ 
+     public:
+       explicit Go2RTCManager(Monitor *parent_);
++      static bool retry_unverified(CURLcode res, const std::string &endpoint) {
++        return zm_curl_retry_unverified(res, config.go2rtc_verify_tls, "Go2RTC", "ZM_GO2RTC_VERIFY_TLS", endpoint);
++      }
+       ~Go2RTCManager();
+       void load_from_monitor();
+       int add_to_Go2RTC();
+@@ -597,6 +611,9 @@ class Monitor : public std::enable_shared_from_this<Monitor> {
+ 
+    public:
+     explicit JanusManager(Monitor *parent_);
++    static bool retry_unverified(CURLcode res, const std::string &endpoint) {
++      return zm_curl_retry_unverified(res, config.janus_verify_tls, "JANUS", "ZM_JANUS_VERIFY_TLS", endpoint);
++    }
+     ~JanusManager();
+     void load_from_monitor();
+     int add_to_janus();
+diff --git a/src/zm_monitor_go2rtc.cpp b/src/zm_monitor_go2rtc.cpp
+index 279d358..0bfa4ec 100644
+--- a/src/zm_monitor_go2rtc.cpp
++++ b/src/zm_monitor_go2rtc.cpp
+@@ -210,11 +210,7 @@ int Monitor::Go2RTCManager::check_Go2RTC() {
+   CURLcode res = curl_easy_perform(curl);
+ 
+   // If SSL verification failed, retry without verification and remember for future calls
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("Go2RTC: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -428,11 +424,7 @@ int Monitor::Go2RTCManager::delete_stream(const std::string &name) {
+   CURLcode res = curl_easy_perform(curl);
+ 
+   // If SSL verification failed, retry without verification and remember for future calls
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("Go2RTC: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -500,11 +492,7 @@ std::pair<CURLcode, std::string> Monitor::Go2RTCManager::CURL_PUT(const std::str
+   CURLcode res = curl_easy_perform(curl);
+ 
+   // If SSL verification failed, retry without verification and remember for future calls
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("Go2RTC: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+diff --git a/src/zm_monitor_janus.cpp b/src/zm_monitor_janus.cpp
+index feb985c..9804f68 100644
+--- a/src/zm_monitor_janus.cpp
++++ b/src/zm_monitor_janus.cpp
+@@ -166,11 +166,7 @@ int Monitor::JanusManager::check_janus() {
+   }
+   CURLcode res = curl_easy_perform(curl);
+ 
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("JANUS: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -289,11 +285,7 @@ int Monitor::JanusManager::add_to_janus() {
+   }
+   res = curl_easy_perform(curl);
+ 
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("JANUS: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -377,11 +369,7 @@ int Monitor::JanusManager::remove_from_janus() {
+   }
+   CURLcode res = curl_easy_perform(curl);
+ 
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("JANUS: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -437,11 +425,7 @@ int Monitor::JanusManager::get_janus_session() {
+   }
+   res = curl_easy_perform(curl);
+ 
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("JANUS: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -491,11 +475,7 @@ int Monitor::JanusManager::get_janus_handle() {
+   }
+   res = curl_easy_perform(curl);
+ 
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("JANUS: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+diff --git a/src/zm_monitor_rtsp2web.cpp b/src/zm_monitor_rtsp2web.cpp
+index 77298a3..b1d69b7 100644
+--- a/src/zm_monitor_rtsp2web.cpp
++++ b/src/zm_monitor_rtsp2web.cpp
+@@ -97,11 +97,7 @@ int Monitor::RTSP2WebManager::check_RTSP2Web() {
+   CURLcode res = curl_easy_perform(curl);
+ 
+   // If SSL verification failed, retry without verification and remember for future calls
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("RTSP2Web: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -180,11 +176,7 @@ int Monitor::RTSP2WebManager::add_to_RTSP2Web() {
+   res = curl_easy_perform(curl);
+ 
+   // If SSL verification failed, retry without verification and remember for future calls
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("RTSP2Web: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+@@ -244,11 +236,7 @@ int Monitor::RTSP2WebManager::remove_from_RTSP2Web() {
+   CURLcode res = curl_easy_perform(curl);
+ 
+   // If SSL verification failed, retry without verification and remember for future calls
+-  if (!ssl_verification_failed &&
+-      (res == CURLE_SSL_CACERT || res == CURLE_SSL_PEER_CERTIFICATE || res == CURLE_SSL_CACERT_BADFILE ||
+-       res == CURLE_SSL_CERTPROBLEM || res == CURLE_PEER_FAILED_VERIFICATION)) {
+-    Warning("RTSP2Web: SSL certificate verification failed for %s (%s), retrying without verification",
+-            url_for_log(endpoint).c_str(), curl_easy_strerror(res));
++  if (!ssl_verification_failed && retry_unverified(res, endpoint)) {
+     ssl_verification_failed = true;
+     response.clear();
+     curl_easy_reset(curl);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6dc339f..8434995 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -149,6 +149,7 @@ set(TEST_SOURCES
+   zm_janus_ids.cpp
+   zm_janus_refresh.cpp
+   zm_janus_errors.cpp
++  zm_stream_verify_tls.cpp
+   zm_rtsp2web_check.cpp
+   zm_local_camera.cpp
+   zm_libvnc_loader.cpp
+diff --git a/tests/perl/test_control_verify_tls.pl b/tests/perl/test_control_verify_tls.pl
+new file mode 100644
+index 0000000..963b1ed
+--- /dev/null
++++ b/tests/perl/test_control_verify_tls.pl
+@@ -0,0 +1,124 @@
++#!/usr/bin/perl
++#
++# ZoneMinder::Control and the monitor's Verify TLS setting (Monitors.VerifyTLS).
++#
++# When a request to an https camera fails on its certificate, the control
++# modules send it again without the check and keep the check off. The retry
++# carries the camera's credentials. That stays the default, because cameras
++# usually ship a self-signed certificate. A monitor with Verify TLS on is not
++# retried: the request fails and the agent keeps verifying.
++#
++# Run as: perl tests/perl/test_control_verify_tls.pl
++# ZM_CONTROL_LIB may name another scripts/ZoneMinder/lib to test instead.
++#
++use strict;
++use warnings;
++use FindBin;
++use lib "$FindBin::Bin/../../scripts/ZoneMinder/lib";
++use lib ($ENV{ZM_CONTROL_LIB} // ());
++
++BEGIN {
++  # Optional CPAN modules that are only used by the config helpers.
++  if (!eval { require URI::Encode; 1 }) {
++    delete $INC{'URI/Encode.pm'};
++    $INC{'URI/Encode.pm'} = __FILE__;
++    no strict 'refs';
++    *{'URI::Encode::uri_encode'} = sub { return $_[0]; };
++  }
++}
++
++use LWP::UserAgent;
++use HTTP::Request;
++use ZoneMinder::Control;
++
++my $failures = 0;
++my $passes = 0;
++
++sub check {
++  my ($name, $got, $want) = @_;
++  if ((defined $got ? $got : '(undef)') eq (defined $want ? $want : '(undef)')) {
++    $passes++;
++    print "ok - $name\n";
++  } else {
++    $failures++;
++    print "FAIL - $name\n";
++    print '  got:  '.(defined $got ? $got : '(undef)')."\n";
++    print '  want: '.(defined $want ? $want : '(undef)')."\n";
++  }
++}
++
++package FakeResponse;
++sub new { return bless {status => $_[1]}, $_[0]; }
++sub is_success { $_[0]->{status} =~ /^2/ ? 1 : 0 }
++sub status_line { $_[0]->{status} }
++sub content { '' }
++sub decoded_content { '' }
++
++# A camera with a self-signed certificate: refused until the agent has been
++# told not to verify. Counts what it was asked.
++package FakeUserAgent;
++sub new { return bless {verify => 1, requests => 0}, $_[0]; }
++sub answer {
++  my $self = shift;
++  $self->{requests}++;
++  return FakeResponse->new('500 SSL certificate verify failed') if $self->{verify};
++  return FakeResponse->new('200 OK');
++}
++sub get { return $_[0]->answer(); }
++sub request { return $_[0]->answer(); }
++sub ssl_opts {
++  my ($self, %opts) = @_;
++  $self->{verify} = 0 if exists $opts{verify_hostname} and !$opts{verify_hostname};
++}
++
++package main;
++
++sub control {
++  my $verify_tls = shift;
++  my $monitor = {Id => 7, ControlAddress => 'https://192.0.2.1'};
++  $monitor->{VerifyTLS} = $verify_tls if defined $verify_tls;
++  return bless {
++    Monitor => $monitor,
++    BaseURL => 'https://192.0.2.1/',
++    ua => FakeUserAgent->new(),
++  }, 'ZoneMinder::Control';
++}
++
++my %calls = (
++  get => sub { $_[0]->get('cgi-bin/ptz.cgi?move=up') },
++  put => sub { $_[0]->put('cgi-bin/ptz.cgi', 'move=up') },
++  post => sub { $_[0]->post('cgi-bin/ptz.cgi', {move => 'up'}) },
++);
++
++foreach my $method (sort keys %calls) {
++  foreach my $off (undef, 0) {
++    my $c = control($off);
++    my $res = $calls{$method}->($c);
++    my $label = "$method, Verify TLS ".(defined $off ? 'off' : 'not set');
++    check("$label: retried without the check and answered", $res->status_line, '200 OK');
++    check("$label: two requests", $c->{ua}->{requests}, 2);
++    check("$label: the check stays off", $c->{ssl_verify_disabled}, 1);
++  }
++
++  my $c = control(1);
++  my $res = $calls{$method}->($c);
++  check("$method, Verify TLS on: the certificate failure is the answer", $res->status_line, '500 SSL certificate verify failed');
++  check("$method, Verify TLS on: one request, no retry", $c->{ua}->{requests}, 1);
++  check("$method, Verify TLS on: the agent still verifies", $c->{ua}->{verify}, 1);
++  check("$method, Verify TLS on: the check is not marked off", $c->{ssl_verify_disabled} ? 1 : 0, 0);
++}
++
++# A failure that is not about the certificate is not retried either way.
++check('another error is not a certificate failure', control(0)->tlsRetryAllowed('500 Can\'t connect to 192.0.2.1:443'), 0);
++check('a module without a monitor (probe) may retry', (bless {}, 'ZoneMinder::Control')->tlsRetryAllowed('500 SSL certificate verify failed'), 1);
++
++# The modules with a fallback or a switch of their own follow the same setting.
++my $lib = ($ENV{ZM_CONTROL_LIB} // "$FindBin::Bin/../../scripts/ZoneMinder/lib").'/ZoneMinder/Control';
++sub source { my $f = shift; local $/; open(my $fh, '<', "$lib/$f") or die "$lib/$f: $!"; return <$fh>; }
++check('ONVIF asks before its retry', scalar(() = source('ONVIF.pm') =~ /tlsRetryAllowed\(/g), 1);
++check('Dahua asks before both retries', scalar(() = source('Dahua.pm') =~ /tlsRetryAllowed\(/g), 2);
++check('Grandstream keeps the check on when asked', scalar(() = source('Grandstream.pm') =~ /SSL_verify_mode => 0x00\) unless \$self->verifyTLS\(\);/g), 1);
++check('Reolink_HTTP keeps the check on when asked (both places)', scalar(() = source('Reolink_HTTP.pm') =~ /eq 'https' and !\$self->verifyTLS\(\)\) \{/g), 2);
++
++print "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
+diff --git a/tests/php/test_camera_tls_verify.php b/tests/php/test_camera_tls_verify.php
+new file mode 100644
+index 0000000..592e51e
+--- /dev/null
++++ b/tests/php/test_camera_tls_verify.php
+@@ -0,0 +1,165 @@
++<?php
++// Test: the per-monitor Verify TLS setting (Monitors.VerifyTLS) for the web UI's
++// own requests to cameras.
++//
++// The image proxy (view=image&proxy=, the Add Monitors thumbnails) never checked
++// a camera's certificate, and the network probe's curl() retried any certificate
++// failure without the check. Cameras usually ship self-signed certificates, so
++// that stays the default. A monitor with VerifyTLS on gets its certificate
++// checked, and a failure is not retried without it.
++//
++// curl() is taken from monitor_probe.php and run against stubbed curl_*
++// functions: the source is evaluated in a namespace, where unqualified calls
++// resolve to the stubs first. image.php and the rest of the wiring can't be
++// loaded without the web bootstrap, so they are checked in the source.
++//
++// Run as: php tests/php/test_camera_tls_verify.php
++
++namespace CurlStub\ZM {
++  require_once __DIR__.'/../../web/includes/log_redact.php';
++  function urlForLog($url) { return \ZM\urlForLog($url); }
++  function Warning($m) { $GLOBALS['stub']['warnings'][] = $m; }
++  function Debug($m) {}
++  function Error($m) { $GLOBALS['stub']['errors'][] = $m; }
++}
++
++namespace CurlStub {
++  const CURLOPT_FOLLOWLOCATION = 52;
++  const CURLOPT_HTTPAUTH = 107;
++  const CURLAUTH_DIGEST = 2;
++  const CURLOPT_USERPWD = 10005;
++  const CURLOPT_URL = 10002;
++  const CURLOPT_RETURNTRANSFER = 19913;
++  const CURLOPT_SSL_VERIFYPEER = 64;
++  const CURLOPT_SSL_VERIFYHOST = 81;
++  const CURLOPT_HEADER = 42;
++  const CURLOPT_COOKIESESSION = 96;
++  const CURLOPT_CONNECTTIMEOUT = 78;
++  const CURLOPT_TIMEOUT = 13;
++  const CURLINFO_HEADER_SIZE = 2097163;
++  const CURLE_SSL_CACERT = 60;
++  const CURLE_SSL_PEER_CERTIFICATE = 51;
++  const CURLE_SSL_CACERT_BADFILE = 77;
++  const CURLE_SSL_CERTPROBLEM = 58;
++
++  function function_exists($name) { return $name == 'curl_version' ? true : \function_exists($name); }
++  // Each handle records its options; curl_exec() answers from the script:
++  // true = the camera answers, 'ssl' = certificate verify failure, unless the
++  // handle has VERIFYPEER false, which always gets the answer.
++  function curl_init() {
++    $GLOBALS['stub']['handles'][] = array();
++    return count($GLOBALS['stub']['handles']) - 1;
++  }
++  function curl_setopt($ch, $opt, $value) { $GLOBALS['stub']['handles'][$ch][$opt] = $value; }
++  function curl_exec($ch) {
++    $h = $GLOBALS['stub']['handles'][$ch];
++    $GLOBALS['stub']['errno'] = 0;
++    if ($GLOBALS['stub']['camera'] == 'self-signed' and $h[CURLOPT_SSL_VERIFYPEER] !== false) {
++      $GLOBALS['stub']['errno'] = CURLE_SSL_CACERT;
++      return false;
++    }
++    return "HTTP/1.1 200 OK\r\n\r\nbody";
++  }
++  function curl_error($ch) { return $GLOBALS['stub']['errno'] ? 'SSL certificate problem: self-signed certificate' : ''; }
++  function curl_errno($ch) { return $GLOBALS['stub']['errno']; }
++  function curl_getinfo($ch, $opt = null) { return $opt === CURLINFO_HEADER_SIZE ? strlen("HTTP/1.1 200 OK\r\n\r\n") : array(); }
++  function curl_close($ch) {}
++}
++
++namespace {
++
++$failures = 0;
++$passes = 0;
++
++function check($name, $got, $want) {
++  global $failures, $passes;
++  if ($got === $want) {
++    $passes++;
++    echo "ok - $name\n";
++  } else {
++    $failures++;
++    echo "FAIL - $name (got ".var_export($got, true).", want ".var_export($want, true).")\n";
++  }
++}
++
++$root = __DIR__.'/../..';
++$probe = file_get_contents($root.'/web/includes/monitor_probe.php');
++if (!preg_match('/^function curl\(.*?^}\n/ms', $probe, $m)) {
++  echo "FAIL - could not find curl() in monitor_probe.php\n";
++  exit(1);
++}
++eval('namespace CurlStub; '.$m[0]);
++
++// Runs curl() against a camera; returns [body, VERIFYPEER of each handle, warnings].
++function probe_camera($camera, $verify_tls = null) {
++  $GLOBALS['stub'] = array('camera'=>$camera, 'handles'=>array(), 'warnings'=>array(), 'errors'=>array(), 'errno'=>0);
++  $url = 'https://cam.example:8443/info';
++  $body = ($verify_tls === null) ? \CurlStub\curl('GET', $url, 'u', 'p') : \CurlStub\curl('GET', $url, 'u', 'p', $verify_tls);
++  $peers = array();
++  foreach ($GLOBALS['stub']['handles'] as $h) $peers[] = $h[\CurlStub\CURLOPT_SSL_VERIFYPEER];
++  return array($body, $peers, $GLOBALS['stub']['warnings']);
++}
++
++echo "probe curl(), Verify TLS off (default): as before\n";
++list($body, $peers, $warnings) = probe_camera('self-signed');
++check('no argument: self-signed camera answers after a retry without the check', $body, 'body');
++check('no argument: checked first, then retried unchecked', $peers, array(true, false));
++list($body, $peers) = probe_camera('self-signed', false);
++check('off: self-signed camera answers', $body, 'body');
++check('off: checked first, then retried unchecked', $peers, array(true, false));
++list($body, $peers) = probe_camera('trusted', false);
++check('off: trusted camera answers on the first try', array($body, $peers), array('body', array(true)));
++
++echo "\nprobe curl(), Verify TLS on\n";
++list($body, $peers, $warnings) = probe_camera('self-signed', true);
++check('on: self-signed camera gives nothing', $body, '');
++check('on: no retry without the check', $peers, array(true));
++check('on: one warning naming the host and the setting', count($warnings) == 1 and
++  strpos($warnings[0], 'cam.example') !== false and strpos($warnings[0], 'Verify TLS') !== false, true);
++check('on: the warning has no credentials', strpos(implode(' ', $warnings), 'u:p') === false, true);
++list($body, $peers) = probe_camera('trusted', true);
++check('on: trusted camera answers, checked', array($body, $peers), array('body', array(true)));
++
++echo "\nprobe plumbing\n";
++check('probeNetwork reads VerifyTLS of the monitor at that address (both scans)',
++  substr_count($probe, '$verify_tls = (isset($monitors[$ip]) and $monitors[$ip]->VerifyTLS());'), 2);
++check('every probe call passes it', array(substr_count($probe, "call_user_func('probe'"),
++  preg_match_all("/call_user_func\('probe'[^\n]*, \\\$verify_tls\);/", $probe)), array(4, 4));
++check('every curl() call passes it', array(substr_count($probe, "curl('GET'"),
++  preg_match_all("/curl\('GET', [^\n]*, \\\$verify_tls\);/", $probe)), array(3, 3));
++check('one place turns verification off', substr_count($probe, 'CURLOPT_SSL_VERIFYPEER, false'), 1);
++
++echo "\nimage proxy\n";
++$image = file_get_contents($root.'/web/views/image.php');
++check('no hard-coded verify_peer false', (bool)preg_match('/verify_peer(_name)?"\s*=>\s*false/', $image), false);
++check('off unless a monitor says otherwise', strpos($image, '$verify_tls = false;') !== false, true);
++check('read from the monitor named by mid, if the user can see it',
++  (bool)preg_match('/if \(\$verify_monitor and \$verify_monitor->canView\(\)\) \{\s*\$verify_tls = \(bool\)\$verify_monitor->VerifyTLS\(\);/', $image), true);
++check('verify_peer and verify_peer_name follow it',
++  (bool)preg_match('/"verify_peer"=>\$verify_tls,\s*"verify_peer_name"=>\$verify_tls,/', $image), true);
++$js = file_get_contents($root.'/web/skins/classic/views/js/add_monitors.js');
++check('add_monitors passes mid for a camera that has a monitor',
++  strpos($js, "if (stream.Monitor && stream.Monitor.Id) src += '&mid='+encodeURIComponent(stream.Monitor.Id);") !== false, true);
++
++echo "\nsetting\n";
++$def = "`VerifyTLS` tinyint(1) unsigned NOT NULL default '0'";
++check('zm_create.sql.in: column, default 0', strpos(file_get_contents($root.'/db/zm_create.sql.in'), $def) !== false, true);
++$updates = glob($root.'/db/zm_update-*.sql');
++usort($updates, function($a, $b) {
++  $v = function($f) { return preg_replace('/^.*zm_update-(.*)\.sql$/', '$1', $f); };
++  return version_compare($v($a), $v($b));
++});
++$latest = end($updates);
++check('newest update script adds the same column', strpos(file_get_contents($latest), 'ADD COLUMN '.$def) !== false, true);
++check('update script matches version.txt', basename($latest), 'zm_update-'.trim(file_get_contents($root.'/version.txt')).'.sql');
++check('Monitor object default 0', strpos(file_get_contents($root.'/web/includes/Monitor.php'),
++  "'VerifyTLS' => array('type'=>'boolean', 'default'=>0),") !== false, true);
++$functions = file_get_contents($root.'/web/includes/functions.php');
++check('an unticked checkbox saves 0', (bool)preg_match('/^function monitorFormUncheckedDefaults\(.*?^}\n/ms', $functions, $m) and
++  strpos($m[0], "'VerifyTLS' => 0") !== false, true);
++check('monitor view has the checkbox', strpos(file_get_contents($root.'/web/skins/classic/views/monitor.php'),
++  'name="newMonitor[VerifyTLS]"') !== false, true);
++
++echo "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
++}
+diff --git a/tests/php/test_image_proxy_fopen.php b/tests/php/test_image_proxy_fopen.php
+new file mode 100644
+index 0000000..54c6252
+--- /dev/null
++++ b/tests/php/test_image_proxy_fopen.php
+@@ -0,0 +1,64 @@
++<?php
++// Regression test for the image proxy in web/views/image.php (view=image&proxy=).
++//
++// When a camera answers with a Digest challenge, the proxy opens the URL a second
++// time with an Authorization header. That second fopen() was not checked: a
++// camera that refused the second connection (out of sessions, rebooting) made
++// stream_get_meta_data(false) throw a TypeError, and the request ended in a PHP
++// fatal error and a 500 instead of the "Authentication Failed" image.
++//
++// image.php can't be included without the rest of the web bootstrap and a camera
++// to talk to, so this checks the proxy block of the source: every stream it opens
++// is tested before it is used.
++//
++// Run as: php tests/php/test_image_proxy_fopen.php
++
++$failures = 0;
++$passes = 0;
++
++function check($name, $got, $want) {
++  global $failures, $passes;
++  if ($got === $want) {
++    $passes++;
++    echo "ok - $name\n";
++  } else {
++    $failures++;
++    echo "FAIL - $name (got ".var_export($got, true).", want ".var_export($want, true).")\n";
++  }
++}
++
++$source = file_get_contents(__DIR__.'/../../web/views/image.php');
++if (!preg_match('/^if \(!empty\(\$_REQUEST\[\'proxy\'\]\)\) \{\n.*?^}\n/ms', $source, $m)) {
++  echo "FAIL - could not find the proxy block in image.php\n";
++  exit(1);
++}
++$lines = explode("\n", $m[0]);
++
++// Code lines only: comments and blank lines dropped, trimmed.
++$code = array();
++foreach ($lines as $line) {
++  $t = trim($line);
++  if ($t === '' or preg_match('#^(//|\#|/?\*)#', $t)) continue;
++  $code[] = $t;
++}
++
++$opens = 0;
++$unchecked = array();
++foreach ($code as $i => $line) {
++  if (!preg_match('/^\$fp = @?fopen\(/', $line)) continue;
++  $opens++;
++  $next = isset($code[$i + 1]) ? $code[$i + 1] : '';
++  if (!preg_match('/^if \((!\$fp|\$fp)\)/', $next)) $unchecked[] = $line.'  ->  '.$next;
++}
++check('the proxy opens the camera url twice (first try, Digest retry)', $opens, 2);
++check('each fopen() result is tested on the next line', $unchecked, array());
++
++// After the Digest retry, $fp can be false when the loop ends: the read loop and
++// fclose() must not assume a stream.
++$read_loop = array_values(array_filter($code, function($l) { return strpos($l, 'while (') === 0 and strpos($l, 'Content-Length') !== false; }));
++check('the read loop tests $fp', count($read_loop) == 1 and (bool)preg_match('/^while \(\$fp (and|&&) /', $read_loop[0]), true);
++$closes = array_values(array_filter($code, function($l) { return strpos($l, 'fclose($fp)') !== false; }));
++check('fclose($fp) is guarded', count($closes) == 1 and strpos($closes[0], 'if ($fp) fclose($fp);') === 0, true);
++
++echo "\n$passes passed, $failures failed\n";
++exit($failures ? 1 : 0);
+diff --git a/tests/zm_stream_verify_tls.cpp b/tests/zm_stream_verify_tls.cpp
+new file mode 100644
+index 0000000..9bd7b0c
+--- /dev/null
++++ b/tests/zm_stream_verify_tls.cpp
+@@ -0,0 +1,115 @@
++/*
++ * This file is part of the ZoneMinder Project. See AUTHORS file for Copyright information
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation; either version 2 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#include "zm_catch2.h"
++
++#include "zm_config.h"
++#include "zm_monitor.h"
++
++#include <string>
++
++#if HAVE_LIBCURL
++
++namespace {
++
++const std::string kEndpoint = "https://user:pass@server.example/api";
++
++// The managers are nested in Monitor, so reach their decision through a subclass.
++class StreamMonitor : public Monitor {
++ public:
++  static bool Janus(CURLcode res) { return JanusManager::retry_unverified(res, kEndpoint); }
++  static bool Go2RTC(CURLcode res) { return Go2RTCManager::retry_unverified(res, kEndpoint); }
++  static bool RTSP2Web(CURLcode res) { return RTSP2WebManager::retry_unverified(res, kEndpoint); }
++};
++
++const CURLcode kCertificateFailures[] = {
++    CURLE_SSL_CACERT, CURLE_SSL_PEER_CERTIFICATE, CURLE_SSL_CACERT_BADFILE, CURLE_SSL_CERTPROBLEM,
++    CURLE_PEER_FAILED_VERIFICATION};
++
++struct SavedOptions {
++  bool janus = config.janus_verify_tls;
++  bool go2rtc = config.go2rtc_verify_tls;
++  bool rtsp2web = config.rtsp2web_verify_tls;
++  ~SavedOptions() {
++    config.janus_verify_tls = janus;
++    config.go2rtc_verify_tls = go2rtc;
++    config.rtsp2web_verify_tls = rtsp2web;
++  }
++};
++
++void Set(bool janus, bool go2rtc, bool rtsp2web) {
++  config.janus_verify_tls = janus;
++  config.go2rtc_verify_tls = go2rtc;
++  config.rtsp2web_verify_tls = rtsp2web;
++}
++
++}  // namespace
++
++// The requests to these servers carry their secret or login and the cameras'
++// RTSP credentials. Off, a certificate failure is retried without the check,
++// as before. On, nothing more is sent to a peer whose certificate failed.
++TEST_CASE("Stream servers: with VERIFY_TLS off a certificate failure is retried unchecked", "[Janus][Go2RTC][RTSP2Web]") {
++  SavedOptions saved;
++  Set(false, false, false);
++  for (CURLcode res : kCertificateFailures) {
++    REQUIRE(StreamMonitor::Janus(res));
++    REQUIRE(StreamMonitor::Go2RTC(res));
++    REQUIRE(StreamMonitor::RTSP2Web(res));
++  }
++}
++
++TEST_CASE("Stream servers: with VERIFY_TLS on a certificate failure is not retried", "[Janus][Go2RTC][RTSP2Web]") {
++  SavedOptions saved;
++  Set(true, true, true);
++  for (CURLcode res : kCertificateFailures) {
++    REQUIRE_FALSE(StreamMonitor::Janus(res));
++    REQUIRE_FALSE(StreamMonitor::Go2RTC(res));
++    REQUIRE_FALSE(StreamMonitor::RTSP2Web(res));
++  }
++}
++
++TEST_CASE("Stream servers: each server follows its own VERIFY_TLS option", "[Janus][Go2RTC][RTSP2Web]") {
++  SavedOptions saved;
++  Set(true, false, false);
++  REQUIRE_FALSE(StreamMonitor::Janus(CURLE_PEER_FAILED_VERIFICATION));
++  REQUIRE(StreamMonitor::Go2RTC(CURLE_PEER_FAILED_VERIFICATION));
++  REQUIRE(StreamMonitor::RTSP2Web(CURLE_PEER_FAILED_VERIFICATION));
++  Set(false, true, false);
++  REQUIRE(StreamMonitor::Janus(CURLE_PEER_FAILED_VERIFICATION));
++  REQUIRE_FALSE(StreamMonitor::Go2RTC(CURLE_PEER_FAILED_VERIFICATION));
++  REQUIRE(StreamMonitor::RTSP2Web(CURLE_PEER_FAILED_VERIFICATION));
++  Set(false, false, true);
++  REQUIRE(StreamMonitor::Janus(CURLE_PEER_FAILED_VERIFICATION));
++  REQUIRE(StreamMonitor::Go2RTC(CURLE_PEER_FAILED_VERIFICATION));
++  REQUIRE_FALSE(StreamMonitor::RTSP2Web(CURLE_PEER_FAILED_VERIFICATION));
++}
++
++TEST_CASE("Stream servers: a failure that is not about the certificate is never retried unchecked",
++          "[Janus][Go2RTC][RTSP2Web]") {
++  SavedOptions saved;
++  for (bool verify : {false, true}) {
++    Set(verify, verify, verify);
++    for (CURLcode res : {CURLE_OK, CURLE_COULDNT_CONNECT, CURLE_OPERATION_TIMEDOUT, CURLE_SSL_CONNECT_ERROR}) {
++      REQUIRE_FALSE(StreamMonitor::Janus(res));
++      REQUIRE_FALSE(StreamMonitor::Go2RTC(res));
++      REQUIRE_FALSE(StreamMonitor::RTSP2Web(res));
++    }
++  }
++}
++
++#endif  // HAVE_LIBCURL
+diff --git a/web/includes/Monitor.php b/web/includes/Monitor.php
+index 1c39003..e8fd1f4 100644
+--- a/web/includes/Monitor.php
++++ b/web/includes/Monitor.php
+@@ -275,6 +275,7 @@ class Monitor extends ZM_Object {
+     'Options' =>  null,
+     'User'  =>  null,
+     'Pass'  =>  null,
++    'VerifyTLS' => array('type'=>'boolean', 'default'=>0),
+     // These are NOT NULL default 0 in the db, but 0 is not a valid value. FIXME
+     'Width' => null,
+     'Height' => null,
+diff --git a/web/includes/functions.php b/web/includes/functions.php
+index 9a251f0..3dabcb3 100644
+--- a/web/includes/functions.php
++++ b/web/includes/functions.php
+@@ -2028,7 +2028,8 @@ function monitorFormUncheckedDefaults() {
+       'SectionLengthWarn' => 0,
+       'SOAP_wsa_compl' => 0,
+       'ONVIF_Event_Tags' => 0,
+-      'CPUAffinity' => 0
++      'CPUAffinity' => 0,
++      'VerifyTLS' => 0
+       );
+ 
+   # The Control tab is only drawn with ZM_OPT_CONTROL and View permission on
+diff --git a/web/includes/monitor_probe.php b/web/includes/monitor_probe.php
+index 5a7c4af..a100ffe 100644
+--- a/web/includes/monitor_probe.php
++++ b/web/includes/monitor_probe.php
+@@ -130,13 +130,13 @@ function probe_userinfo($username, $password) {
+   return rawurlencode((string)$username).':'.rawurlencode((string)$password);
+ }
+ 
+-function probeAxisCommunicationsAB($ip, $username, $password) {
+-  return probeAxis($ip, $username, $password);
++function probeAxisCommunicationsAB($ip, $username, $password, $verify_tls=false) {
++  return probeAxis($ip, $username, $password, $verify_tls);
+ }
+ 
+ // Probe Network Cameras
+ //
+-function probeAxis($ip, $username, $password) {
++function probeAxis($ip, $username, $password, $verify_tls=false) {
+   if (!$username) $username = 'root';
+   if (!$password) $password = 'password';
+   $cameras = [];
+@@ -154,7 +154,7 @@ function probeAxis($ip, $username, $password) {
+   );
+ 
+   $url = 'http://'.$ip.'/axis-cgi/admin/param.cgi?action=list';
+-  $content = curl('GET', $url, $username, $password);
++  $content = curl('GET', $url, $username, $password, $verify_tls);
+   #ZM\Debug($content);
+ 
+   if ($content) {
+@@ -260,7 +260,10 @@ function wget($method, $url, $username, $password) {
+   return implode("\n", $output);
+ }
+ 
+-function curl($method, $url, $username, $password) {
++// $verify_tls comes from the camera's monitor (Monitors.VerifyTLS). Off, the
++// certificate is checked first and a failure is retried without the check, as
++// self-signed camera certificates need. On, a failure is not retried.
++function curl($method, $url, $username, $password, $verify_tls=false) {
+   if (function_exists('curl_version')) {
+     $ch = curl_init();
+     #curl_setopt($ch, CURLOPT_FORBID_REUSE, 1);
+@@ -286,9 +289,13 @@ function curl($method, $url, $username, $password) {
+       $errno = curl_errno($ch);
+       // SSL certificate problem errors
+       // Note: CURLE_PEER_FAILED_VERIFICATION (51) may not be defined in all PHP versions
+-      if ($errno == CURLE_SSL_CACERT || $errno == CURLE_SSL_PEER_CERTIFICATE || 
++      $ssl_error = ($errno == CURLE_SSL_CACERT || $errno == CURLE_SSL_PEER_CERTIFICATE ||
+           $errno == CURLE_SSL_CACERT_BADFILE || $errno == CURLE_SSL_CERTPROBLEM ||
+-          $errno == 51 || strpos($error, 'SSL') !== false) {
++          $errno == 51 || strpos($error, 'SSL') !== false);
++      if ($ssl_error and $verify_tls) {
++        $host = parse_url($url, PHP_URL_HOST);
++        ZM\Warning("Certificate check failed for $host ($error); not retrying without it because Verify TLS is on for this camera's monitor");
++      } else if ($ssl_error) {
+         ZM\Warning('SSL certificate verification failed for '.ZM\urlForLog($url)." ($error), retrying without verification");
+         
+         // Retry without SSL verification
+@@ -501,11 +508,11 @@ function probeHikvision($ip, $username, $password) {
+   return $cameras;
+ }
+ 
+-function probeZhejiangUniviewTechnologiesCoLtd($ip, $username, $password) {
+-  return probeUniview($ip, $username, $password);
++function probeZhejiangUniviewTechnologiesCoLtd($ip, $username, $password, $verify_tls=false) {
++  return probeUniview($ip, $username, $password, $verify_tls);
+ }
+ 
+-function probeUniview($ip, $username, $password) {
++function probeUniview($ip, $username, $password, $verify_tls=false) {
+   if (!$username) $username = 'admin';
+   if (!$password) $password = '123456';
+   $cameras = [];
+@@ -526,7 +533,7 @@ function probeUniview($ip, $username, $password) {
+   );
+ 
+   $device_url = 'http://'.$ip.'/LAPI/V1.0/System/DeviceBasicInfo';
+-  $json_str = curl('GET', $device_url, $username, $password);
++  $json_str = curl('GET', $device_url, $username, $password, $verify_tls);
+   if ($json_str) {
+     $device_info = json_decode($json_str, true);
+     if ($device_info && isset($device_info['Response'])) {
+@@ -547,7 +554,7 @@ function probeUniview($ip, $username, $password) {
+   }
+ 
+   $streams_url = 'http://'.$ip.'/LAPI/V1.0/Channels/0/Media/Video/Streams';
+-  $json_str = curl('GET', $streams_url, $username, $password);
++  $json_str = curl('GET', $streams_url, $username, $password, $verify_tls);
+   if ($json_str) {
+     $streams_info = json_decode($json_str, true);
+     if ($streams_info && isset($streams_info['Response']['Data']['StreamInfos'])) {
+@@ -943,10 +950,13 @@ function probeNetwork() {
+         ZM\Debug("Not Continuing because offilter $filter_manufacturer != ".$macBase['type']);
+       }
+       if (function_exists('probe'.$macBase['type'])) {
++        // A camera that already has a monitor is probed with that monitor's
++        // Verify TLS setting; one without a monitor as before (not checked).
++        $verify_tls = (isset($monitors[$ip]) and $monitors[$ip]->VerifyTLS());
+         if (!$username and isset($monitors[$ip])) {
+           $monitor = $monitors[$ip];
+           ZM\Debug("Using auth from monitor $ip for user ".$monitor->User());
+-          $new_cameras = call_user_func('probe'.$macBase['type'], $ip, $monitors[$ip]->User(), $monitors[$ip]->Pass());
++          $new_cameras = call_user_func('probe'.$macBase['type'], $ip, $monitors[$ip]->User(), $monitors[$ip]->Pass(), $verify_tls);
+           if (!$new_cameras) {
+             ZM\Warning('probe'.$macBase['type'].' returned nothing');
+           } else {
+@@ -954,7 +964,7 @@ function probeNetwork() {
+           }
+         } else {
+           ZM\Debug("Not Using auth from monitor $ip, user $username");
+-          $cameras[$mac] = call_user_func('probe'.$macBase['type'], $ip, $username, $password);
++          $cameras[$mac] = call_user_func('probe'.$macBase['type'], $ip, $username, $password, $verify_tls);
+         }
+       } else {
+         ZM\Debug("No probe function for {$macBase['type']}");
+@@ -990,12 +1000,13 @@ function probeNetwork() {
+           }
+           if ($macBase['type'] != 'Unknown' and function_exists('probe'.$macBase['type'])) {
+             ZM\Debug("Calling ".$macBase['type']);
++            $verify_tls = (isset($monitors[$ip]) and $monitors[$ip]->VerifyTLS());
+             $found_cameras = [];
+             if (!$username and isset($monitors[$ip])) {
+-              $found_cameras = call_user_func('probe'.$macBase['type'], $ip, $monitors[$ip]->User(), $monitors[$ip]->Pass());
++              $found_cameras = call_user_func('probe'.$macBase['type'], $ip, $monitors[$ip]->User(), $monitors[$ip]->Pass(), $verify_tls);
+             } else {
+               ZM\Debug("Not Using auth from monitor $ip, user $username");
+-              $found_cameras = call_user_func('probe'.$macBase['type'], $ip, $username, $password);
++              $found_cameras = call_user_func('probe'.$macBase['type'], $ip, $username, $password, $verify_tls);
+             }
+             if (count($found_cameras)) {
+               $cameras[$mac] += $found_cameras;
+diff --git a/web/lang/en_gb.php b/web/lang/en_gb.php
+index e3f1917..31cbcc2 100644
+--- a/web/lang/en_gb.php
++++ b/web/lang/en_gb.php
+@@ -842,6 +842,7 @@ $SLANG = array(
+     'SortDesc'              => 'Desc',
+     'SourceColours'         => 'Source Colours',
+     'SourcePath'            => 'Source Path',
++    'VerifyTLS'             => 'Verify TLS certificate',
+     'SourceSecondPath'      => 'Source Second Path',
+     'SourceType'            => 'Source Type',
+     'SOAP WSA COMPLIANCE'   => 'SOAP WSA Compliance',
+@@ -1270,6 +1271,9 @@ $OLANG = array(
+         HTTP - Use HTTP tunneling as transport protocol, which is useful for passing proxies.~~
+       '
+ 	),
++	'OPTIONS_VERIFYTLS' => array(
++		'Help' => 'Check the camera\'s TLS certificate when the web interface itself fetches from it over https: the Add Monitors thumbnail and the network probe for a camera that already has this monitor. Off by default, because cameras usually ship a self-signed certificate. Turn it on only once the camera\'s certificate, or the CA that signed it, is trusted on the ZoneMinder server; an untrusted certificate is then refused instead of accepted. Video capture is not affected by this setting.'
++	),
+ 	'OPTIONS_EXIF' => array(
+ 		'Help' => 'Enable this option to embed EXIF data into each jpeg frame.'
+ 	),
+diff --git a/web/skins/classic/views/js/add_monitors.js b/web/skins/classic/views/js/add_monitors.js
+index 2449289..64f46b3 100644
+--- a/web/skins/classic/views/js/add_monitors.js
++++ b/web/skins/classic/views/js/add_monitors.js
+@@ -81,6 +81,8 @@ function decorateStreams(streams) {
+     if (ZM_WEB_LIST_THUMBS && stream.camera && stream.camera.mjpegstream) {
+       // The image proxy requires the CSRF token since it is exempt from the POST check.
+       let src = '?view=image&proxy='+encodeURIComponent(stream.camera.mjpegstream);
++      // A camera that already has a monitor is fetched with its Verify TLS setting.
++      if (stream.Monitor && stream.Monitor.Id) src += '&mid='+encodeURIComponent(stream.Monitor.Id);
+       if (ZM_ENABLE_CSRF_MAGIC === '1') src += '&'+csrfMagicName+'='+encodeURIComponent(csrfMagicToken);
+       stream.Thumbnail = '<img src="'+src+'" width="'+ZM_WEB_LIST_THUMB_WIDTH+'"/>';
+     }
+diff --git a/web/skins/classic/views/monitor.php b/web/skins/classic/views/monitor.php
+index 2203c96..b530e4f 100644
+--- a/web/skins/classic/views/monitor.php
++++ b/web/skins/classic/views/monitor.php
+@@ -941,6 +941,18 @@ if (count($localMethods)>1) {
+             <label><?php echo translate('Options'); echo makeHelpLink('OPTIONS_'.strtoupper($monitor->Type())) ?></label>
+             <textarea name="newMonitor[Options]" rows="<?php echo max(2, count(preg_split('/[,\r\n]+/', (string)$monitor->Options()))) ?>"><?php echo validHtmlStr($monitor->Options()) ?></textarea>
+           <li>
++<?php
++      }
++      if ( $monitor->Type() == 'Ffmpeg' or $monitor->Type() == 'Remote' ) {
++?>
++          <li class="VerifyTLS">
++            <label><?php echo translate('VerifyTLS'); echo makeHelpLink('OPTIONS_VERIFYTLS') ?></label>
++            <input type="checkbox" name="newMonitor[VerifyTLS]" value="1"<?php echo $monitor->VerifyTLS() ? ' checked="checked"' : '' ?>/>
++          </li>
++<?php
++      } else {
++?>
++          <input type="hidden" name="newMonitor[VerifyTLS]" value="<?php echo $monitor->VerifyTLS() ? 1 : 0 ?>"/>
+ <?php
+       }
+ ?>
+diff --git a/web/views/image.php b/web/views/image.php
+index f5e67e6..b1fe414 100644
+--- a/web/views/image.php
++++ b/web/views/image.php
+@@ -150,6 +150,19 @@ if (!empty($_REQUEST['proxy'])) {
+   $username = isset($url_parts['user']) ? $url_parts['user'] : '';
+   $password = isset($url_parts['pass']) ? $url_parts['pass'] : '';
+ 
++  // The camera's TLS certificate is checked only when its monitor asks for it
++  // (Monitors.VerifyTLS, off by default: cameras usually ship a self-signed
++  // certificate). add_monitors passes mid for a camera that already has a
++  // monitor; a camera without one is fetched as before.
++  $verify_tls = false;
++  $verify_mid = isset($_REQUEST['mid']) ? validCardinal($_REQUEST['mid']) : '';
++  if ($verify_mid) {
++    $verify_monitor = ZM\Monitor::find_one(array('Id'=>$verify_mid));
++    if ($verify_monitor and $verify_monitor->canView()) {
++      $verify_tls = (bool)$verify_monitor->VerifyTLS();
++    }
++  }
++
+   $method = 'GET';
+   // preparing http options:
+   $opts = array(
+@@ -164,8 +177,8 @@ if (!empty($_REQUEST['proxy'])) {
+       #"Cookie: foo=bar\r\n"
+     ),
+     'ssl'=>array(
+-      "verify_peer"=>false,
+-      "verify_peer_name"=>false,
++      "verify_peer"=>$verify_tls,
++      "verify_peer_name"=>$verify_tls,
+       "peer_name"=>$host_ip,
+     )
+   );
+@@ -230,6 +243,9 @@ if (!empty($_REQUEST['proxy'])) {
+         $opts['http']['header'] = array($host_header, $request);
+         $context = stream_context_create($opts);
+         $fp = @fopen($fetch_url, 'r', false, $context);
++        // The camera can refuse the authenticated request (out of sessions,
++        // rebooting). Answer with the Authentication Failed image below.
++        if (!$fp) break;
+         $meta_data = stream_get_meta_data($fp);
+         ZM\Debug(print_r(ZM\redactForLog($meta_data), true));
+       } # end if have auth
+@@ -237,7 +253,7 @@ if (!empty($_REQUEST['proxy'])) {
+ 
+     # Read in until we either stop reading or have a second Content-Length
+     $r = '';
+-    while (substr_count($r, 'Content-Length') != 2) {
++    while ($fp and substr_count($r, 'Content-Length') != 2) {
+       $new = fread($fp, 512);
+       if (!$new) break;
+       $r .= $new;
+@@ -272,9 +288,13 @@ if (!empty($_REQUEST['proxy'])) {
+       imagejpeg($img);
+     }
+ 
+-    fclose($fp);
++    if ($fp) fclose($fp);
+   } else {
+     ZM\Debug('Failed to open '.ZM\urlForLog($url));
++    if ($verify_tls) {
++      ZM\Warning('Image proxy could not open '.$host.' for monitor '.$verify_mid.
++        ' with its certificate checked (Verify TLS is on): is the certificate trusted on this server?');
++    }
+     $img = imagecreate(320, 200);
+ 
+     $textbgcolor = imagecolorallocate($img, 0, 0, 0);

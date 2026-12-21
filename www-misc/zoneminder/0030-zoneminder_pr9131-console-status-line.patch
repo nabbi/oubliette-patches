@@ -1,0 +1,267 @@
+ZoneMinder PR #9131: fix: wrap the console's toolbar buttons as one centred row
+https://github.com/ZoneMinder/zoneminder/pull/9131
+PR head 0a31dd25a, 4 commit(s) squashed into one diff.
+
+diff --git a/tests/php/test_console_footer_no_monitors.php b/tests/php/test_console_footer_no_monitors.php
+index 58191e9..66fd1a6 100644
+--- a/tests/php/test_console_footer_no_monitors.php
++++ b/tests/php/test_console_footer_no_monitors.php
+@@ -52,6 +52,7 @@ function canView($a, $id = null) { return false; }
+ function visibleMonitor($id) { return true; }
+ function human_filesize($b) { return (string)$b; }
+ function validHtmlStr($s) { return htmlspecialchars((string)$s); }
++function translate($s) { return $s; }
+ define('ZM_WEB_LIST_THUMBS', false);
+ // The filter helpers the footer builds its links with; querystring is the terms, readable.
+ $fn = file_get_contents($root.'/web/includes/functions.php');
+@@ -67,7 +68,11 @@ function mon($id) {
+     'Width' => 1, 'Height' => 1, 'TotalEvents' => 2, 'HourEvents' => 0, 'DayEvents' => 0, 'WeekEvents' => 0, 'MonthEvents' => 0, 'ArchivedEvents' => 0);
+ }
+ if ($case == 'one') $rows = array(mon(5));
+-if ($case == 'two') $rows = array(mon(5), mon(7));
++if ($case == 'two') {
++  // No Monitor_Status row for 7: the status breakdown counts it as NotRunning.
++  $rows = array(mon(5), mon(7));
++  $rows[1]['Status'] = null;
++}
+ function dbFetchAll($sql, $col = null, $params = null) { return $GLOBALS['rows']; }
+ 
+ $Servers = array();
+@@ -106,4 +111,9 @@ foreach (array('Total', 'Hour', 'Day', 'Week', 'Month', 'Archived') as $period)
+   }
+ }
+ if ($case == 'none') check('the footer still counts no monitors', $data['footer']['monitor_count'], 0);
++if ($case == 'none') check('the status breakdown is empty', $data['statusCounts'], array());
++if ($case == 'two') check('the status breakdown counts each status, in a fixed order', $data['statusCounts'], array(
++  array('status' => 'Running', 'label' => 'StatusRunning', 'count' => 1),
++  array('status' => 'NotRunning', 'label' => 'StatusNotRunning', 'count' => 1),
++));
+ exit($failures ? 1 : 0);
+diff --git a/web/ajax/console.php b/web/ajax/console.php
+index 45a9384..2bd2701 100644
+--- a/web/ajax/console.php
++++ b/web/ajax/console.php
+@@ -90,6 +90,15 @@ function saveMonitorSequence($monitor_ids) {
+   return $ok;
+ }
+ 
++// The status the console shows. A deleted monitor has no daemons, so whatever
++// Monitor_Status row it left behind is stale - report it as Deleted instead of a
++// status the row cannot actually be in. No row means no daemon has run.
++function consoleMonitorStatus($monitor) {
++  if ($monitor['Deleted']) return 'Deleted';
++  if ($monitor['Status']) return $monitor['Status'];
++  return $monitor['Type'] == 'WebSite' ? 'Running' : 'NotRunning';
++}
++
+ // The legacy Function column is skipped: nothing maintains it any more.
+ function monitorMatchesSearch($monitor, $search) {
+   foreach (array('Name', 'Device', 'Id', 'Status') as $field) {
+@@ -376,6 +385,7 @@ function queryRequest() {
+     'total_fps' => 0,
+     'total_analysis_fps' => 0,
+     'total_zones' => 0,
++    'status_counts' => array(),
+     'event_totals' => array(
+       'Total' => array('events' => 0, 'diskspace' => 0),
+       'Hour' => array('events' => 0, 'diskspace' => 0),
+@@ -391,6 +401,10 @@ function queryRequest() {
+     $footer_totals['total_fps'] += isset($monitor['CaptureFPS']) ? floatval($monitor['CaptureFPS']) : 0;
+     $footer_totals['total_analysis_fps'] += isset($monitor['AnalysisFPS']) ? floatval($monitor['AnalysisFPS']) : 0;
+     $footer_totals['total_zones'] += isset($monitor['ZoneCount']) ? intval($monitor['ZoneCount']) : 0;
++    $status = consoleMonitorStatus($monitor);
++    if (!isset($footer_totals['status_counts'][$status]))
++      $footer_totals['status_counts'][$status] = 0;
++    $footer_totals['status_counts'][$status] += 1;
+     
+     foreach (array('Total', 'Hour', 'Day', 'Week', 'Month', 'Archived') as $period) {
+       $footer_totals['event_totals'][$period]['events'] += isset($monitor[$period.'Events']) ? intval($monitor[$period.'Events']) : 0;
+@@ -411,18 +425,8 @@ function queryRequest() {
+     $row['Model'] = $monitor['Model'];
+     $row['Sequence'] = isset($monitor['Sequence']) ? $monitor['Sequence'] : 0;
+     
+-    // Status. A deleted monitor has no daemons, so whatever Monitor_Status row
+-    // it left behind is stale - report it as Deleted instead of a status the
+-    // row cannot actually be in.
+     $row['Deleted'] = $monitor['Deleted'] ? 1 : 0;
+-    if ($monitor['Deleted']) {
+-      $monitor['Status'] = 'Deleted';
+-    } else if (!$monitor['Status']) {
+-      if ($monitor['Type'] == 'WebSite')
+-        $monitor['Status'] = 'Running';
+-      else
+-        $monitor['Status'] = 'NotRunning';
+-    }
++    $monitor['Status'] = consoleMonitorStatus($monitor);
+     $row['Status'] = $monitor['Status'];
+     
+     // Server
+@@ -657,6 +661,26 @@ function queryRequest() {
+     'total_zones' => $footer_totals['total_zones']
+   );
+ 
++  // The status breakdown above the buttons, over every monitor the filters
++  // select, in a fixed order so the line doesn't reshuffle between refreshes.
++  $data['statusCounts'] = array();
++  $status_order = array('Connected', 'Running', 'NotRunning', 'Unknown', 'Deleted');
++  $statuses = array_keys($footer_totals['status_counts']);
++  usort($statuses, function($a, $b) use ($status_order) {
++    $ai = array_search($a, $status_order);
++    $bi = array_search($b, $status_order);
++    if ($ai === false) $ai = count($status_order);
++    if ($bi === false) $bi = count($status_order);
++    return $ai == $bi ? strcmp($a, $b) : $ai - $bi;
++  });
++  foreach ($statuses as $status) {
++    $data['statusCounts'][] = array(
++      'status' => $status,
++      'label' => translate('Status'.$status),
++      'count' => $footer_totals['status_counts'][$status],
++    );
++  }
++
+   // Build filter querystrings for footer event totals (matching header behavior)
+   $eventCountsFooter = array(
+     'Total' => array(
+diff --git a/web/skins/classic/css/base/views/console.css b/web/skins/classic/css/base/views/console.css
+index 818bc23..673f57c 100644
+--- a/web/skins/classic/css/base/views/console.css
++++ b/web/skins/classic/css/base/views/console.css
+@@ -163,11 +163,40 @@ body.sticky #monitorList thead {
+   align-items: flex-start;
+   justify-content: space-between;
+ }
+-.rightButtons {
+-  margin-left: auto;
++/* One wrapping row for every button, so a narrow window wraps them centred, with
++   a gap between lines, rather than each group wrapping on its own. */
++#monitorsContainer #toolbar {
++  justify-content: center;
++  gap: 0.5em 4px;
+ }
++#monitorsContainer #toolbar .middleButtons,
++#monitorsContainer #toolbar .rightButtons {
++  display: contents;
++}
++/* A dot in the row's status colours and a count per status; the label and share
++   are in each entry's title. */
+ .statusBreakdown {
+-  margin-right: auto;
++  display: flex;
++  align-items: center;
++  align-self: center;
++  column-gap: 0.8em;
++  margin-right: 0.8em;
++  white-space: nowrap;
++}
++/* bootstrap-table floats the buttons left and its search and column controls right.
++   The breakdown no longer fills the row, so keep the controls on the line below. */
++#monitorsContainer .fixed-table-toolbar .search,
++#monitorsContainer .fixed-table-toolbar .columns {
++  clear: left;
++}
++.statusBreakdown .status {
++  display: inline-flex;
++  align-items: center;
++  cursor: default;
++}
++.statusBreakdown .status .material-icons {
++  font-size: 0.9em;
++  margin-right: 0.2em;
+ }
+ 
+ @media screen and (max-width:1280px) {
+diff --git a/web/skins/classic/views/console.php b/web/skins/classic/views/console.php
+index b1abce5..eaf1646 100644
+--- a/web/skins/classic/views/console.php
++++ b/web/skins/classic/views/console.php
+@@ -116,21 +116,8 @@ $total_capturing_bandwidth = 0;
+ $total_fps = 0;
+ $total_analysis_fps = 0;
+ 
+-$status_counts = array();
+ for ( $i = 0; $i < count($displayMonitors); $i++ ) {
+   $monitor = &$displayMonitors[$i];
+-  if ( $monitor['Deleted'] ) {
+-    # Whatever Monitor_Status row a deleted monitor left behind is stale.
+-    $monitor['Status'] = 'Deleted';
+-  } else if ( !$monitor['Status'] ) {
+-    if ( $monitor['Type'] == 'WebSite' )
+-     $monitor['Status'] = 'Running';
+-    else
+-     $monitor['Status'] = 'NotRunning';
+-  }
+-  if ( !isset($status_counts[$monitor['Status']]) )
+-    $status_counts[$monitor['Status']] = 0;
+-  $status_counts[$monitor['Status']] += 1;
+   $zoneCount += $monitor['ZoneCount'];
+   unset($monitor);
+ } // end foreach display monitor
+@@ -159,17 +146,8 @@ echo $navbar ?>
+       <form name="monitorForm" id="monitorForm" method="post" action="?view=<?php echo $view; ?>">
+         <input type="hidden" name="action" value=""/>
+         <div id="toolbar" class="container-fluid pt-2 pb-2">
+-          <div class="statusBreakdown">
+-<?php
+-  $html = '';
+-  foreach ( array_keys($status_counts) as $status ) {
+-      
+-    $html .= '<span class="status"><label>'.translate('Status'.$status).'</label>'.round(100*($status_counts[$status]/count($displayMonitors)),1).'%</span>';
+-  }
+-  echo $html;
+-?>
+-      </div>
+-
++          <!-- Filled by console.js from each table refresh, so it follows the monitors' state. -->
++          <div class="statusBreakdown"></div>
+       <div class="middleButtons">
+ <?php
+   if ($canEditMonitors and (ZM_PATH_ARP or ZM_PATH_ARP_SCAN)) {
+diff --git a/web/skins/classic/views/js/console.js b/web/skins/classic/views/js/console.js
+index 39fcdcd..8cf88af 100644
+--- a/web/skins/classic/views/js/console.js
++++ b/web/skins/classic/views/js/console.js
+@@ -78,6 +78,35 @@ function updateFooter(footer) {
+   }
+ }
+ 
++// The dot colour per status, as the monitor rows use them: capturing, a daemon
++// without frames, no daemon. Deleted (only with that filter) and unknown are grey.
++const statusDotClass = {
++  Connected: 'infoText',
++  Running: 'warnText',
++  NotRunning: 'errorText',
++};
++
++// Fill the status breakdown in the button row: a dot and a count per status over
++// the monitors the filters select, with the label and share in its title.
++// Redrawn only when it changes.
++function updateStatusBreakdown(statusCounts) {
++  const line = $j('.statusBreakdown');
++  if (!line.length || !Array.isArray(statusCounts)) return;
++  const total = statusCounts.reduce(function(sum, s) {
++    return sum + s.count;
++  }, 0);
++  const entries = statusCounts.map(function(s) {
++    const pct = total ? Math.round(1000 * s.count / total) / 10 : 0;
++    const tip = s.label + ': ' + s.count + ' (' + pct + '%)';
++    return $j('<span class="status"></span>').attr({'data-status': s.status, 'title': tip}).append(
++        $j('<i class="material-icons" aria-hidden="true">lens</i>').addClass(statusDotClass[s.status] || 'text-muted'),
++        $j('<span class="sr-only"></span>').text(s.label + ' '),
++        $j('<span class="count"></span>').text(s.count));
++  });
++  const html = $j('<div></div>').append(entries).html();
++  if (line.html() != html) line.html(html);
++}
++
+ // Called by bootstrap-table to retrieve monitor data
+ function ajaxRequest(params) {
+   if (deferTableRequestWhileHidden(table)) return;
+@@ -176,6 +205,7 @@ function ajaxRequest(params) {
+       if (data.footer) {
+         updateFooter(data.footer);
+       }
++      updateStatusBreakdown(data.statusCounts);
+     },
+     error: function(jqXHR) {
+       // An aborted request is superseded by a newer one; that newer request

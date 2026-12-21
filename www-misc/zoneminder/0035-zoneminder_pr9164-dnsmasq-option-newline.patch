@@ -1,0 +1,34 @@
+ZoneMinder PR #9164: fix: the dnsmasq option name check refuses a name that ends in a newline
+https://github.com/ZoneMinder/zoneminder/pull/9164
+PR head 85536faf6, 1 commit(s) squashed into one diff.
+
+diff --git a/tests/php/test_dnsmasq_conf_text.php b/tests/php/test_dnsmasq_conf_text.php
+index f49dd3f..3d23c9b 100644
+--- a/tests/php/test_dnsmasq_conf_text.php
++++ b/tests/php/test_dnsmasq_conf_text.php
+@@ -94,5 +94,11 @@ check('rejects a newline in a dhcp-host key',
+ check('rejects a newline in an option name',
+   dnsmasqConfText(["x\ndhcp-script" => 'a']) === false);
+ 
++check('rejects a denied name that ends in a newline',
++  dnsmasqConfText(["dhcp-script\n" => '/tmp/x.sh']) === false);
++
++check('rejects any option name that ends in a newline',
++  dnsmasqConfText(["interface\n" => 'eth0']) === false);
++
+ echo "\n$tests tests, $failures failures\n";
+ exit($failures ? 1 : 0);
+diff --git a/web/includes/functions.php b/web/includes/functions.php
+index 9a251f0..021da5b 100644
+--- a/web/includes/functions.php
++++ b/web/includes/functions.php
+@@ -2762,7 +2762,8 @@ function dnsmasqConfText($config) {
+   ];
+   $unsafe = function($text) { return preg_match('/[\r\n\0]/', (string)$text); };
+   foreach ($config as $name=>$value) {
+-    if (!preg_match('/^[a-z0-9-]+$/', (string)$name) or in_array($name, $denied)) return false;
++    # D: without it $ also matches before a final newline, and "dhcp-script\n" is not in $denied.
++    if (!preg_match('/^[a-z0-9-]+$/D', (string)$name) or in_array($name, $denied)) return false;
+     if (is_array($value)) {
+       foreach ($value as $k=>$v) {
+         if ($unsafe($k) or (is_array($v) ? true : $unsafe($v))) return false;

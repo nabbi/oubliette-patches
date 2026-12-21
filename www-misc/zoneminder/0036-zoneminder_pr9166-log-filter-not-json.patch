@@ -1,0 +1,75 @@
+ZoneMinder PR #9166: fix: a log filter that is not JSON lists no rows and is not cleared as "all"
+https://github.com/ZoneMinder/zoneminder/pull/9166
+PR head 7420d53a7, 1 commit(s) squashed into one diff.
+
+diff --git a/tests/php/test_log_invalid_filter_matches_nothing.php b/tests/php/test_log_invalid_filter_matches_nothing.php
+index e1e3d14..02401d3 100644
+--- a/tests/php/test_log_invalid_filter_matches_nothing.php
++++ b/tests/php/test_log_invalid_filter_matches_nothing.php
+@@ -16,6 +16,7 @@ if ($argc < 3) {
+     'bad-start', 'bad-end-with-level', 'normalised-start', 'normalised-end',
+     'unknown-level', 'level-list-nested', 'serverid-array',
+     'component-nested', 'delete-bad-start-with-component', 'delete-serverid-array',
++    'filter-not-json', 'filter-json-scalar', 'delete-filter-not-json', 'filter-empty-object', 'filter-empty-string',
+     'no-filter', 'blank-filter', 'valid-level', 'valid-dates', 'epoch-start', 'serverid-zero',
+     'component-empty-list', 'component-mixed', 'delete-valid-component',
+   );
+@@ -118,6 +119,21 @@ switch ($case) {
+   case 'delete-serverid-array':
+     $_REQUEST = array('task' => 'delete', 'all' => 1, 'ServerId' => array('1'));
+     break;
++  case 'filter-not-json':
++    $_REQUEST = $q + array('filter' => '{"Message":"boom"');
++    break;
++  case 'filter-json-scalar':
++    $_REQUEST = $q + array('filter' => '"boom"');
++    break;
++  case 'delete-filter-not-json':
++    $_REQUEST = array('task' => 'delete', 'all' => 1, 'filter' => '{"Message":"boom"');
++    break;
++  case 'filter-empty-object':
++    $_REQUEST = $q + array('filter' => '{}');
++    break;
++  case 'filter-empty-string':
++    $_REQUEST = $q + array('filter' => '');
++    break;
+   case 'no-filter':
+     $_REQUEST = $q;
+     break;
+@@ -197,6 +213,22 @@ switch ($case) {
+     ok('clear all with a list as ServerId does not truncate', count($GLOBALS['dbQuery']) === 0);
+     ok('and says why', count($GLOBALS['errors']) === 1);
+     break;
++  case 'filter-not-json':
++    ok('a filter that is not JSON lists no rows', $matchesNothing);
++    break;
++  case 'filter-json-scalar':
++    ok('a filter that is JSON but not a list of columns lists no rows', $matchesNothing);
++    break;
++  case 'delete-filter-not-json':
++    ok('clear all with a filter that is not JSON does not truncate', count($GLOBALS['dbQuery']) === 0);
++    ok('and says why', count($GLOBALS['errors']) === 1);
++    break;
++  case 'filter-empty-object':
++    ok('an empty filter object is still no filter', !$hasWhere);
++    break;
++  case 'filter-empty-string':
++    ok('an empty filter string is still no filter', !$hasWhere);
++    break;
+   case 'no-filter':
+     ok('no filter lists everything', !$hasWhere);
+     break;
+diff --git a/web/ajax/log.php b/web/ajax/log.php
+index 61064d7..cec93e7 100644
+--- a/web/ajax/log.php
++++ b/web/ajax/log.php
+@@ -188,6 +188,9 @@ function logFilter() {
+   // Advanced search contains an array of "column name" => "search text" pairs
+   // Bootstrap table sends json_ecoded array, which we must decode
+   $advsearch = (isset($_REQUEST['filter']) and is_string($_REQUEST['filter'])) ? json_decode($_REQUEST['filter'], JSON_OBJECT_AS_ARRAY) : array();
++  // A filter that was sent but does not decode to a list of columns cannot be read.
++  // Read as "no filter" it would list every row, and Clear Logs would empty the table.
++  if (!is_array($advsearch) and $_REQUEST['filter'] !== '') $invalid = true;
+   // json_decode can return null, and count(null) is a fatal error on PHP 8.
+   $advsearch = is_array($advsearch) ? $advsearch : array();
+   // Search contains a user entered string to search on
