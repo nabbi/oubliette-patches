@@ -18,6 +18,7 @@ fix with no pull request; its first lines name the commit instead.
 | 0038 | [#9170](https://github.com/ZoneMinder/zoneminder/pull/9170) | The monitor probe follows redirects only to the camera's own host |
 | 0039 | [#9123](https://github.com/ZoneMinder/zoneminder/pull/9123) | go2rtc guide: a go2rtc setup whose API can't run commands, an Apache authorizer (`misc/go2rtc-authz.php`), and an example unit that doesn't run as root |
 | 0040 | none yet | Montage: a single monitor in fullscreen keeps its aspect ratio and fits the screen (it was squashed or cut off on screens wider than the camera), and its tile goes back to its size afterwards |
+| 0041 | [#8980](https://github.com/ZoneMinder/zoneminder/pull/8980) (draft) | Motion detection on the secondary stream when Analysis Source is Secondary. With Decoding Ondemand the main stream is decoded only for live viewers (keyframes otherwise), which cuts capture load |
 
 ## Which builds
 
@@ -49,6 +50,14 @@ goes.
 
 0034 changes the comment in `/etc/zm/conf.d/03-stream-socket.conf`; merge it
 with `dispatch-conf` or `etc-update`.
+
+0041 is a draft pull request; the patch is its head at the time (first lines
+of the file), not a final version. It needs no database change. Per camera:
+Analysis Source Secondary, Second Path set to the camera's sub stream, and
+Decoding Ondemand. Without a working sub stream, motion detection falls back to
+the main stream and logs "motion detection is using the main stream". Zone
+thresholds stay as they are. To go back, set Analysis Source to Primary and
+Decoding to Always; that setting also works without the patch.
 
 ## Dropping a patch
 
