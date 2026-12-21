@@ -1,0 +1,46 @@
+ZoneMinder: warn when go2rtc live view fails on a host other than ZM_GO2RTC_PATH's
+No upstream pull request yet (local fix).
+Commit 6b058b0b3 on master 85e661ed4 + 0030-0041.
+
+diff --git a/web/js/MonitorStream.js b/web/js/MonitorStream.js
+index 04c2213e2..af433a199 100644
+--- a/web/js/MonitorStream.js
++++ b/web/js/MonitorStream.js
+@@ -2,6 +2,29 @@
+ const streaming = [];
+ const NO_SOCKET_GRACE_MS = 3000;
+ 
++/* go2rtc reached under another host than this page loses the login: the browser
++ * keeps ZoneMinder's session cookie to the host it was set for and sends this
++ * page as the websocket's Origin, so a web server that asks ZoneMinder before
++ * passing the websocket on (go2rtc.rst) answers 401, and go2rtc refuses an
++ * Origin that isn't its own host. The player then falls back with nothing to
++ * say why; say it once per page, when a go2rtc player fails.
++ */
++let go2rtcOtherHostWarned = false;
++function warnGo2rtcOtherHost() {
++  if (go2rtcOtherHostWarned || !ZM_GO2RTC_PATH) return;
++  let go2rtcHost;
++  try {
++    go2rtcHost = go2rtcApiUrl(ZM_GO2RTC_PATH).host;
++  } catch {
++    return; // A path that doesn't parse fails on its own, with its own error.
++  }
++  if (go2rtcHost === window.location.host) return;
++  go2rtcOtherHostWarned = true;
++  zmWarning(`go2rtc live view failed: ZM_GO2RTC_PATH is on ${go2rtcHost} but this page is on ${window.location.host}. ` +
++    `The browser doesn't send the ZoneMinder login to another host, so live view falls back to another player. ` +
++    `Open ZoneMinder on ${go2rtcHost}, or set ZM_GO2RTC_PATH to the host users open.`);
++}
++
+ /* Does this ajax/stream.php failure mean the zms behind our connkey is gone?
+  *
+  * Only then is it right to tear the stream down and start a new one, because
+@@ -2557,6 +2580,7 @@ function MonitorStream(monitorData) {
+ 
+   this.streamErrorRegistration = function(fatal = false) {
+     const currentPlayer = this.player;
++    if (currentPlayer && currentPlayer.indexOf('go2rtc') === 0) warnGo2rtcOtherHost();
+     // Go2RTC Auto is plain 'go2rtc' until a mode reports itself, and no name
+     // below is contained in it. Count the error against every go2rtc mode, or
+     // a failure before the mode is known never reaches the limit.
