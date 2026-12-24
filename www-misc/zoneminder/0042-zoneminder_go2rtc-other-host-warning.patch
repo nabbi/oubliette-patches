@@ -1,6 +1,6 @@
 ZoneMinder: warn when go2rtc live view fails on a host other than ZM_GO2RTC_PATH's
-No upstream pull request yet (local fix).
-Commit 6b058b0b3 on master 85e661ed4 + 0030-0041.
+Issue https://github.com/ZoneMinder/zoneminder/issues/9172, no pull request yet.
+Commit 84185b305, branch fix/b171-go2rtc-other-host-warning.
 
 diff --git a/web/js/MonitorStream.js b/web/js/MonitorStream.js
 index 04c2213e2..af433a199 100644

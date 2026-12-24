@@ -1,6 +1,6 @@
 ZoneMinder: one monitor's fullscreen on Montage keeps the picture's aspect ratio
-No upstream pull request yet (local fix).
-Commit ddd22b5ae on master 85e661ed4.
+Issue https://github.com/ZoneMinder/zoneminder/issues/9171, no pull request yet.
+Commit e49d0749c, branch fix/b168-montage-fullscreen.
 
 diff --git a/web/skins/classic/views/js/montage.js b/web/skins/classic/views/js/montage.js
 index 80b4c0252..728fb0ddc 100644
