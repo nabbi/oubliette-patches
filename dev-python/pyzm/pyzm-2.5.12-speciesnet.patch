@@ -3,27 +3,32 @@ Name wild animals with Google's SpeciesNet
 New framework "speciesnet": MegaDetector finds the animals, SpeciesNet's
 classifier names them, both as ONNX models in OpenCV on the CPU or the GPU.
 pyzm.serve loads both from one directory, models/speciesnet/. The models are
-not included, export-speciesnet.py next to this patch makes them.
+not included, export-speciesnet.py next to this patch makes them (the same
+script as scripts/export_speciesnet.py in here).
 
-For dev-python/pyzm-2.5.12-r3 of the oubliette overlay. Not sent upstream.
+For dev-python/pyzm-2.5.12-r3 of the oubliette overlay. Prepared for
+pyzmNg, not sent yet.
 
 diff --git a/docs/guide/detection.rst b/docs/guide/detection.rst
-index 0c339bc..b680da5 100644
+index 0c339bc..dd0946b 100644
 --- a/docs/guide/detection.rst
 +++ b/docs/guide/detection.rst
-@@ -219,6 +219,65 @@ Audio detections have ``detection_type="audio"`` and a dummy bounding box
+@@ -219,6 +219,71 @@ Audio detections have ``detection_type="audio"`` and a dummy bounding box
  (``BBox(0, 0, 1, 1)``) since audio has no spatial location.
  
  
 +Wildlife (SpeciesNet)
-+----------------------
++~~~~~~~~~~~~~~~~~~~~~
 +
 +The YOLO models know ten animals, and no deer, raccoon, fox or coyote.  The
 +``speciesnet`` framework names those.  It runs two models with OpenCV, on the
 +CPU or the GPU: MegaDetector finds the animals, and the classifier of Google's
 +`SpeciesNet <https://github.com/google/cameratrapai>`__ names each one.
 +
-+pyzm does not ship the models.  They belong in one directory::
++pyzm does not ship the models.  ``scripts/export_speciesnet.py`` in the pyzmNg
++repository downloads the originals and converts them.  It needs PyTorch, so run
++it in its own virtualenv, on any machine; its docstring lists the commands.  The
++results belong in one directory::
 +
 +   /var/lib/zmeventnotification/models/speciesnet/
 +       megadetector.onnx   a MegaDetector exported to ONNX, YOLO11 type
@@ -51,6 +56,9 @@ index 0c339bc..b680da5 100644
 +           object_min_confidence: 0.4
 +           object_processor: gpu
 +
++``union`` keeps what both models find, so an animal can have two labels: YOLO may
++call a coyote ``dog`` or ``cat``, and that label stays next to ``coyote``.
++
 +``pyzm.serve`` loads the directory by its name: ``--models "SpeciesNet=speciesnet"``.
 +
 +* ``object_min_confidence`` is how sure the detector must be that there is an
@@ -77,7 +85,7 @@ index 0c339bc..b680da5 100644
  Loading from YAML config
  ~~~~~~~~~~~~~~~~~~~~~~~~~~
  
-@@ -657,6 +716,9 @@ All backends implement the ``MLBackend`` interface (``load()``,
+@@ -657,6 +722,9 @@ All backends implement the ``MLBackend`` interface (``load()``,
     * - BirdnetBackend
       - ``birdnet``
       - Audio bird species identification (6500+ species) via ``birdnet-analyzer``
@@ -87,12 +95,25 @@ index 0c339bc..b680da5 100644
  
  The YOLO backend is selected automatically based on the weights file extension:
  ``.onnx`` files use ``YoloOnnx`` (with letterboxing, end-to-end model support,
+diff --git a/docs/guide/serve.rst b/docs/guide/serve.rst
+index 981ce5e..c4c3092 100644
+--- a/docs/guide/serve.rst
++++ b/docs/guide/serve.rst
+@@ -283,6 +283,8 @@ declaration instead.
+ The framework is inferred from the file extension:
+ 
+ - ``.onnx`` -- OpenCV DNN (ONNX runtime)
++- ``speciesnet.onnx`` -- SpeciesNet, together with the ``megadetector.onnx`` next to
++  it, which is then not listed as a model of its own
+ - ``.weights`` -- OpenCV DNN (Darknet format, also needs a ``.cfg`` file)
+ - ``.tflite`` -- Coral Edge TPU runtime (processor forced to ``tpu``)
+ 
 diff --git a/pyzm/ml/backends/speciesnet.py b/pyzm/ml/backends/speciesnet.py
 new file mode 100644
-index 0000000..2410f54
+index 0000000..3aea30a
 --- /dev/null
 +++ b/pyzm/ml/backends/speciesnet.py
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,306 @@
 +"""SpeciesNet backend: finds animals in a picture and names the species.
 +
 +Two ONNX models, both run by OpenCV:
@@ -122,7 +143,7 @@ index 0000000..2410f54
 +
 +logger = logging.getLogger("pyzm.ml")
 +
-+#: File names in a model directory that ``pyzm.serve`` can load by name.
++#: File names in a model directory; ``pyzm.ml.detector`` finds the pair by them.
 +CLASSIFIER_FILE = "speciesnet.onnx"
 +DETECTOR_FILE = "megadetector.onnx"
 +SPECIES_FILE = "species.txt"
@@ -132,7 +153,8 @@ index 0000000..2410f54
 +SPECIES_MIN_CONFIDENCE = 0.6
 +
 +# What the classifier calls something that is no animal.  MegaDetector took it
-+# for one, and the object model next to this one names people and cars.
++# for one, and the object model next to this one names people and cars.  "blank"
++# is not here: the classifier also says that about animals it cannot make out.
 +_NOT_ANIMAL = {"human": "human", "vehicle": "vehicle"}
 +
 +#: Used when there is no species file: animals of North America, and kangaroos
@@ -170,7 +192,7 @@ index 0000000..2410f54
 +sheep: ovis
 +goat: capra
 +kangaroo: macropodidae
-+turkey: meleagris
++turkey: meleagris species, wild turkey, ocellated turkey
 +bird: aves
 +"""
 +
@@ -251,7 +273,7 @@ index 0000000..2410f54
 +        if "names" not in meta:
 +            raise ValueError(
 +                f"{self.name}: {self._config.weights} has no class names in its metadata; "
-+                "it was not made by the SpeciesNet export script"
++                "make it with scripts/export_speciesnet.py"
 +            )
 +        names = ast.literal_eval(meta["names"])
 +        return [names[i] for i in range(len(names))]
@@ -349,13 +371,17 @@ index 0000000..2410f54
 +        return "cpu" if "cpu" in both else both[0]
 +
 +    def load(self) -> None:
-+        self._detector.load()
++        # Only what is missing: when the classifier failed, the next frame gets here again.
++        # A detector counts as loaded before its classes are read, so ask for those.
++        if not self._detector.classes:
++            self._detector.load()
 +        if ANIMAL not in (self._detector.classes or []):
 +            raise ValueError(
 +                f"{self.name}: {self._detector._config.weights} has no class {ANIMAL!r}, "
 +                "so it is not a MegaDetector model"
 +            )
-+        self._classifier.load()
++        if not self._classifier.is_loaded:
++            self._classifier.load()
 +
 +    def detect(self, image: "np.ndarray") -> list[Detection]:
 +        if not self.is_loaded:
@@ -395,32 +421,42 @@ index 0000000..2410f54
 +            )
 +        return detections
 diff --git a/pyzm/ml/detector.py b/pyzm/ml/detector.py
-index a8b5a1b..536c9f3 100644
+index a8b5a1b..17fc24e 100644
 --- a/pyzm/ml/detector.py
 +++ b/pyzm/ml/detector.py
-@@ -56,6 +56,17 @@ _WEIGHT_EXTS = {".weights", ".onnx", ".tflite"}
+@@ -24,6 +24,7 @@ import time
+ from pathlib import Path
+ from typing import TYPE_CHECKING
+ 
++from pyzm.ml.backends.speciesnet import CLASSIFIER_FILE, DETECTOR_FILE
+ from pyzm.ml.pipeline import ModelPipeline
+ from pyzm.models.config import (
+     DetectorConfig,
+@@ -56,6 +57,19 @@ _WEIGHT_EXTS = {".weights", ".onnx", ".tflite"}
  _LABEL_EXTS = {".names", ".txt", ".labels"}
  
  
-+# SpeciesNet is two models in one directory. This one stands for both.
-+_SPECIESNET_FILE = "speciesnet.onnx"
-+
-+
 +def _weight_files(directory: Path) -> list[Path]:
-+    """Return the model weight files in *directory*, one per model."""
++    """Return the model weight files in *directory*, one per model.
++
++    SpeciesNet is two of them.  Its classifier stands for both and comes first,
++    so that the directory's name means SpeciesNet.
++    """
 +    files = [f for f in sorted(directory.iterdir()) if f.is_file() and f.suffix.lower() in _WEIGHT_EXTS]
-+    speciesnet = [f for f in files if f.name == _SPECIESNET_FILE]
-+    return speciesnet or files
++    if any(f.name == CLASSIFIER_FILE for f in files):
++        files = [f for f in files if f.name != DETECTOR_FILE]
++        files.sort(key=lambda f: f.name != CLASSIFIER_FILE)
++    return files
 +
 +
  def _find_file(directory: Path, ext: str) -> Path | None:
      """Return the first file in *directory* matching the extension."""
      for f in sorted(directory.iterdir()):
-@@ -82,6 +93,16 @@ def _model_config_from_file(
+@@ -82,6 +96,16 @@ def _model_config_from_file(
      suffix = weights_path.suffix.lower()
      name = weights_path.stem
  
-+    if weights_path.name == _SPECIESNET_FILE:
++    if weights_path.name == CLASSIFIER_FILE:
 +        # Its detector and species list are found next to it.
 +        return ModelConfig(
 +            name=name,
@@ -433,7 +469,7 @@ index a8b5a1b..536c9f3 100644
      if suffix == ".onnx":
          return ModelConfig(
              name=name,
-@@ -130,11 +151,10 @@ def _discover_models(
+@@ -130,11 +154,10 @@ def _discover_models(
      for entry in sorted(base_path.iterdir()):
          if not entry.is_dir():
              continue
@@ -449,7 +485,7 @@ index a8b5a1b..536c9f3 100644
  
      if not models:
          logger.warning("No models found in %s", base_path)
-@@ -187,9 +207,8 @@ def _resolve_model_spec(
+@@ -187,9 +210,8 @@ def _resolve_model_spec(
      # 1. Direct directory match: e.g. "yolo11" -> base_path/yolo11/
      candidate_dir = base_path / name
      if candidate_dir.is_dir():
@@ -504,12 +540,119 @@ index 6b4d89e..ee3093b 100644
  
  
  class Processor(str, Enum):
+diff --git a/scripts/export_speciesnet.py b/scripts/export_speciesnet.py
+new file mode 100644
+index 0000000..2cb13fd
+--- /dev/null
++++ b/scripts/export_speciesnet.py
+@@ -0,0 +1,101 @@
++#!/usr/bin/env python3
++"""Make the model directory for pyzm's SpeciesNet backend.
++
++Downloads MegaDetector v1000 "sorrel" and Google's SpeciesNet classifier, and
++writes them as ONNX files that OpenCV can run:
++
++    <out>/megadetector.onnx   finds animals (AGPL-3.0 tools, YOLO11s, 960x960)
++    <out>/speciesnet.onnx     names them (Apache-2.0, 480x480, 2498 classes)
++
++Run it anywhere but in the system's Python: it needs PyTorch and brings its own
++OpenCV.
++
++    python3 -m venv ~/snexport && . ~/snexport/bin/activate
++    pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
++    pip install speciesnet ultralytics onnx onnxslim
++    python scripts/export_speciesnet.py speciesnet/
++
++Then copy the directory to /var/lib/zmeventnotification/models/ on the detector.
++"""
++import argparse
++import hashlib
++import shutil
++import tempfile
++import urllib.request
++from pathlib import Path
++
++MD_URL = "https://github.com/agentmorris/MegaDetector/releases/download/v1000.0/md_v1000.0.0-sorrel.pt"
++MD_SHA256 = "842b5a61b3aeda8fec81b384ef1e9bcc6f042dbac73e2826e3fbf815f9ac0389"
++SPECIESNET = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"
++SPECIESNET_SHA256 = "d099632044e92a0446869e06e5eb282e24706d5266b4acf5b42f5f23e2b50ade"
++
++
++def check(file: Path, expected: str) -> None:
++    """Stop unless *file* is the known one: a .pt file can run code when it is loaded."""
++    found = hashlib.sha256(file.read_bytes()).hexdigest()
++    if found != expected:
++        raise SystemExit(f"{file.name}: SHA-256 is {found}, expected {expected}")
++
++
++def export_detector(out: Path, size: int) -> None:
++    from ultralytics import YOLO
++
++    with tempfile.TemporaryDirectory() as tmp:
++        pt = Path(tmp) / "megadetector.pt"
++        with urllib.request.urlopen(MD_URL, timeout=20) as response, pt.open("wb") as f:
++            shutil.copyfileobj(response, f)
++        check(pt, MD_SHA256)
++        onnx_file = YOLO(pt).export(format="onnx", imgsz=size, opset=20)
++        shutil.move(onnx_file, out / "megadetector.onnx")
++
++
++def export_classifier(out: Path) -> None:
++    import onnx
++    import onnxslim
++    import torch
++    from speciesnet.utils import ModelInfo
++
++    info = ModelInfo(SPECIESNET)
++    check(Path(info.classifier), SPECIESNET_SHA256)
++    net = torch.load(info.classifier, map_location="cpu", weights_only=False).eval()
++    names = [n.strip() for n in Path(info.classifier_labels).read_text(encoding="utf-8").splitlines()]
++
++    class Wrapper(torch.nn.Module):
++        """Takes pictures the way OpenCV lays them out, returns scores from 0 to 1."""
++
++        def __init__(self):
++            super().__init__()
++            self.net = net
++
++        def forward(self, x):
++            return torch.softmax(self.net(x.permute(0, 2, 3, 1)), -1)
++
++    file = out / "speciesnet.onnx"
++    torch.onnx.export(
++        Wrapper(), (torch.rand(1, 3, 480, 480),), str(file), opset_version=17,
++        input_names=["images"], output_names=["scores"], dynamo=False,
++    )
++    model = onnxslim.slim(onnx.load(file))
++    classes = model.graph.output[0].type.tensor_type.shape.dim[-1].dim_value
++    if classes != len(names):
++        raise SystemExit(f"the classifier has {classes} classes but {len(names)} labels")
++    onnx.helper.set_model_props(
++        model, {"task": "classify", "imgsz": "[480, 480]", "names": repr(dict(enumerate(names)))}
++    )
++    onnx.save(model, file)
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("out", type=Path, help="directory to write, e.g. speciesnet/")
++    ap.add_argument("--size", type=int, default=960, help="input size of the detector (default 960, 640 is faster)")
++    args = ap.parse_args()
++    args.out.mkdir(parents=True, exist_ok=True)
++    export_detector(args.out, args.size)
++    export_classifier(args.out)
++    for f in sorted(args.out.glob("*.onnx")):
++        print(f"{f}  {f.stat().st_size / 1e6:.0f} MB")
++
++
++if __name__ == "__main__":
++    main()
 diff --git a/tests/test_ml/test_speciesnet.py b/tests/test_ml/test_speciesnet.py
 new file mode 100644
-index 0000000..24a7ad2
+index 0000000..5a10dca
 --- /dev/null
 +++ b/tests/test_ml/test_speciesnet.py
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,314 @@
 +"""Tests for the SpeciesNet backend: a detector finds animals, a classifier names them.
 +
 +The classifier is a real, tiny ONNX file that OpenCV runs: it answers with the
@@ -609,6 +752,14 @@ index 0000000..24a7ad2
 +    def test_only_whole_names_match(self):
 +        # "fox" must not take the fox squirrel, nor "cat" anything with a cat in it
 +        assert map_classes([FOX_SQ], parse_species("fox")) == [-1]
++
++    def test_guineafowl_is_no_turkey(self):
++        species = parse_species(DEFAULT_SPECIES)
++        labels = [species[i][0] for i in map_classes([
++            "id;aves;galliformes;phasianidae;meleagris;gallopavo;wild turkey",
++            "id;aves;galliformes;numididae;numida;meleagris;helmeted guineafowl",
++        ], species)]
++        assert labels == ["turkey", "bird"]
 +
 +    @pytest.mark.parametrize("text", ["", "# nothing\n", ": procyon\n"])
 +    def test_unusable_list_is_an_error(self, text):
@@ -727,6 +878,13 @@ index 0000000..24a7ad2
 +        with pytest.raises(ValueError, match="no class names"):
 +            backend.load()
 +
++    def test_a_failing_classifier_does_not_reload_the_detector(self, tmp_path):
++        backend = _backend(tmp_path, [], names=None)
++        for _ in range(2):
++            with pytest.raises(ValueError, match="no class names"):
++                backend.load()
++        backend._detector.load.assert_not_called()
++
 +    def test_a_label_that_matches_nothing_is_reported(self, tmp_path, caplog):
 +        backend = _backend(tmp_path, [], species="raccoon: procyon\nunicorn\n")
 +        with caplog.at_level(logging.WARNING, logger="pyzm.ml"):
@@ -761,6 +919,19 @@ index 0000000..24a7ad2
 +        assert (mc.name, mc.framework, mc.processor) == ("Wildlife", ModelFramework.SPECIESNET, Processor.GPU)
 +        assert mc.weights == str(d / "speciesnet.onnx")
 +
++    def test_other_models_in_the_directory_stay(self, tmp_path):
++        from pyzm.ml.detector import _discover_models
++
++        (self._model_dir(tmp_path) / "larch.onnx").touch()
++        assert [m.name for m in _discover_models(tmp_path)] == ["speciesnet", "larch"]
++
++    def test_the_directory_name_means_speciesnet(self, tmp_path):
++        from pyzm.ml.detector import _resolve_model_spec
++
++        d = self._model_dir(tmp_path)
++        (d / "larch.onnx").touch()
++        assert _resolve_model_spec("speciesnet", tmp_path).weights == str(d / "speciesnet.onnx")
++
 +    def test_discovery_lists_it_once(self, tmp_path):
 +        from pyzm.ml.detector import _discover_models
 +
@@ -786,12 +957,13 @@ index 0000000..24a7ad2
 +        from pyzm.ml.pipeline import _create_backend
 +
 +        backend = _create_backend(self._config().models[0])
-+        assert isinstance(backend, SpeciesNetBackend)
 +        assert backend._classifier._config.min_confidence == 0.7
 +
 +    def test_it_can_run_on_the_gateway(self):
 +        from pyzm.ml.pipeline import ModelPipeline
-+        from pyzm.ml.remote import RemoteInferenceBackend
 +
-+        pipeline = ModelPipeline(self._config(), gateway_client=MagicMock())
-+        assert isinstance(pipeline._make_backend(self._config().models[0]), RemoteInferenceBackend)
++        client = MagicMock()
++        client.infer.return_value = []
++        backend = ModelPipeline(self._config(), gateway_client=client)._make_backend(self._config().models[0])
++        assert backend.detect(np.zeros((4, 4, 3), np.uint8)) == []
++        client.infer.assert_called_once()

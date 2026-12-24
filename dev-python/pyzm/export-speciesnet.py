@@ -27,6 +27,14 @@ from pathlib import Path
 MD_URL = "https://github.com/agentmorris/MegaDetector/releases/download/v1000.0/md_v1000.0.0-sorrel.pt"
 MD_SHA256 = "842b5a61b3aeda8fec81b384ef1e9bcc6f042dbac73e2826e3fbf815f9ac0389"
 SPECIESNET = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"
+SPECIESNET_SHA256 = "d099632044e92a0446869e06e5eb282e24706d5266b4acf5b42f5f23e2b50ade"
+
+
+def check(file: Path, expected: str) -> None:
+    """Stop unless *file* is the known one: a .pt file can run code when it is loaded."""
+    found = hashlib.sha256(file.read_bytes()).hexdigest()
+    if found != expected:
+        raise SystemExit(f"{file.name}: SHA-256 is {found}, expected {expected}")
 
 
 def export_detector(out: Path, size: int) -> None:
@@ -34,11 +42,9 @@ def export_detector(out: Path, size: int) -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         pt = Path(tmp) / "megadetector.pt"
-        urllib.request.urlretrieve(MD_URL, pt)
-        # A .pt file can run code when it is loaded, so check it first.
-        found = hashlib.sha256(pt.read_bytes()).hexdigest()
-        if found != MD_SHA256:
-            raise SystemExit(f"{MD_URL}: SHA-256 is {found}, expected {MD_SHA256}")
+        with urllib.request.urlopen(MD_URL, timeout=20) as response, pt.open("wb") as f:
+            shutil.copyfileobj(response, f)
+        check(pt, MD_SHA256)
         onnx_file = YOLO(pt).export(format="onnx", imgsz=size, opset=20)
         shutil.move(onnx_file, out / "megadetector.onnx")
 
@@ -50,6 +56,7 @@ def export_classifier(out: Path) -> None:
     from speciesnet.utils import ModelInfo
 
     info = ModelInfo(SPECIESNET)
+    check(Path(info.classifier), SPECIESNET_SHA256)
     net = torch.load(info.classifier, map_location="cpu", weights_only=False).eval()
     names = [n.strip() for n in Path(info.classifier_labels).read_text(encoding="utf-8").splitlines()]
 
