@@ -1,0 +1,797 @@
+Name wild animals with Google's SpeciesNet
+
+New framework "speciesnet": MegaDetector finds the animals, SpeciesNet's
+classifier names them, both as ONNX models in OpenCV on the CPU or the GPU.
+pyzm.serve loads both from one directory, models/speciesnet/. The models are
+not included, export-speciesnet.py next to this patch makes them.
+
+For dev-python/pyzm-2.5.12-r3 of the oubliette overlay. Not sent upstream.
+
+diff --git a/docs/guide/detection.rst b/docs/guide/detection.rst
+index 0c339bc..b680da5 100644
+--- a/docs/guide/detection.rst
++++ b/docs/guide/detection.rst
+@@ -219,6 +219,65 @@ Audio detections have ``detection_type="audio"`` and a dummy bounding box
+ (``BBox(0, 0, 1, 1)``) since audio has no spatial location.
+ 
+ 
++Wildlife (SpeciesNet)
++----------------------
++
++The YOLO models know ten animals, and no deer, raccoon, fox or coyote.  The
++``speciesnet`` framework names those.  It runs two models with OpenCV, on the
++CPU or the GPU: MegaDetector finds the animals, and the classifier of Google's
++`SpeciesNet <https://github.com/google/cameratrapai>`__ names each one.
++
++pyzm does not ship the models.  They belong in one directory::
++
++   /var/lib/zmeventnotification/models/speciesnet/
++       megadetector.onnx   a MegaDetector exported to ONNX, YOLO11 type
++       speciesnet.onnx     the classifier, its class names in the metadata
++       species.txt         optional, the species list
++
++Run it next to the usual object model, with the ``union`` strategy.  The default
++stops at the first model that finds something:
++
++.. code-block:: yaml
++
++   ml_sequence:
++     object:
++       general:
++         pattern: "^(person|car|dog|cat|animal|deer|raccoon|coyote)$"
++         same_model_sequence_strategy: union
++       sequence:
++         - name: YOLO ONNX
++           object_framework: opencv
++           object_weights: /path/to/yolo26s.onnx
++           object_processor: gpu
++         - name: SpeciesNet
++           object_framework: speciesnet
++           object_weights: /var/lib/zmeventnotification/models/speciesnet/speciesnet.onnx
++           object_min_confidence: 0.4
++           object_processor: gpu
++
++``pyzm.serve`` loads the directory by its name: ``--models "SpeciesNet=speciesnet"``.
++
++* ``object_min_confidence`` is how sure the detector must be that there is an
++  animal, ``species_min_confidence`` (default 0.6) how sure the classifier must
++  be of its name.  Below that, and for a species that is not on the list, the
++  label is ``animal``.
++* With ``pyzm.serve`` only ``object_min_confidence`` comes from the client.  The
++  species list and ``species_min_confidence`` are the server's.
++* ``object_config`` and ``object_labels`` point to another detector or species
++  list.
++
++The species list has one label per line, and after a colon the names it stands
++for.  The first line that matches wins.  A name is a class, order, family, genus,
++species or common name, spelled as SpeciesNet does::
++
++   groundhog: marmota
++   squirrel: sciuridae
++   fox: vulpes, urocyon
++   raccoon: procyon
++
++Without a list pyzm uses one for North America, plus kangaroos
++(``pyzm.ml.backends.speciesnet.DEFAULT_SPECIES``).
++
+ Loading from YAML config
+ ~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 
+@@ -657,6 +716,9 @@ All backends implement the ``MLBackend`` interface (``load()``,
+    * - BirdnetBackend
+      - ``birdnet``
+      - Audio bird species identification (6500+ species) via ``birdnet-analyzer``
++   * - SpeciesNetBackend
++     - ``speciesnet``
++     - Finds wild animals and names the species, see `Wildlife (SpeciesNet)`_
+ 
+ The YOLO backend is selected automatically based on the weights file extension:
+ ``.onnx`` files use ``YoloOnnx`` (with letterboxing, end-to-end model support,
+diff --git a/pyzm/ml/backends/speciesnet.py b/pyzm/ml/backends/speciesnet.py
+new file mode 100644
+index 0000000..2410f54
+--- /dev/null
++++ b/pyzm/ml/backends/speciesnet.py
+@@ -0,0 +1,301 @@
++"""SpeciesNet backend: finds animals in a picture and names the species.
++
++Two ONNX models, both run by OpenCV:
++
++1. MegaDetector, a YOLO model, finds the animals.
++2. Google's SpeciesNet classifier names each one from its cut-out.
++
++It returns ordinary detections, such as ``raccoon`` with a box.  An animal the
++classifier is not sure about, or that is not on the species list, is ``animal``.
++"""
++
++from __future__ import annotations
++
++import copy
++import logging
++from pathlib import Path
++from typing import TYPE_CHECKING
++
++from pyzm.ml.backends.base import MLBackend
++from pyzm.ml.backends.yolo import YoloBase, _cv2_version
++from pyzm.ml.backends.yolo_onnx import YoloOnnx
++from pyzm.models.config import ModelConfig
++from pyzm.models.detection import BBox, Detection
++
++if TYPE_CHECKING:
++    import numpy as np
++
++logger = logging.getLogger("pyzm.ml")
++
++#: File names in a model directory that ``pyzm.serve`` can load by name.
++CLASSIFIER_FILE = "speciesnet.onnx"
++DETECTOR_FILE = "megadetector.onnx"
++SPECIES_FILE = "species.txt"
++
++ANIMAL = "animal"
++#: Certain enough of the name to use it instead of ``animal``.
++SPECIES_MIN_CONFIDENCE = 0.6
++
++# What the classifier calls something that is no animal.  MegaDetector took it
++# for one, and the object model next to this one names people and cars.
++_NOT_ANIMAL = {"human": "human", "vehicle": "vehicle"}
++
++#: Used when there is no species file: animals of North America, and kangaroos
++#: (with wallabies), which YOLO does not know either.  The classifier
++#: knows 2498 labels from all over the world, so without a list it answers with
++#: animals that do not live here.
++DEFAULT_SPECIES = """\
++deer: cervidae
++raccoon: procyon
++opossum: didelphidae
++coyote: coyote
++wolf: grey wolf
++dog: domestic dog
++fox: vulpes, urocyon
++bobcat: lynx
++cougar: puma
++cat: domestic cat
++bear: ursidae
++skunk: mephitidae
++badger: taxidea
++otter: lontra
++weasel: mustelidae
++groundhog: marmota
++chipmunk: tamias, neotamias
++squirrel: sciuridae
++beaver: castor
++porcupine: erethizontidae
++muskrat: ondatra
++mouse: muridae, cricetidae
++rabbit: leporidae
++armadillo: dasypodidae
++hog: suidae
++horse: equidae
++cow: bos
++sheep: ovis
++goat: capra
++kangaroo: macropodidae
++turkey: meleagris
++bird: aves
++"""
++
++
++def parse_species(text: str) -> list[tuple[str, set[str]]]:
++    """Parse a species list: one ``label: name, name`` per line, ``#`` comments.
++
++    A name is one whole part of SpeciesNet's class text, which reads
++    ``class;order;family;genus;species;common name``.  A line without names
++    looks for its label.
++    """
++    species = []
++    for line in text.splitlines():
++        line = line.split("#", 1)[0].strip()
++        if not line:
++            continue
++        label, _, names = line.partition(":")
++        label = label.strip()
++        wanted = {n.strip().lower() for n in names.split(",") if n.strip()}
++        if not label:
++            raise ValueError(f"species list: no label in {line!r}")
++        species.append((label, wanted or {label.lower()}))
++    if not species:
++        raise ValueError("species list is empty")
++    return species
++
++
++def map_classes(classes: list[str], species: list[tuple[str, set[str]]]) -> list[int]:
++    """Return for each SpeciesNet class the index of its *species* line, or -1.
++
++    The first line that matches wins, so ``groundhog: marmota`` goes before
++    ``squirrel: sciuridae``, the family groundhogs belong to.
++    """
++    mapping = []
++    for text in classes:
++        # The labels Google publishes start with an ID.
++        parts = {p.strip().lower() for p in text.split(";")} - {""}
++        mapping.append(next((i for i, (_, names) in enumerate(species) if names & parts), -1))
++    return mapping
++
++
++class _SpeciesClassifier(YoloBase):
++    """The classifier, as a model that finds at most one object: the whole cut-out.
++
++    That way it shares the locking, the GPU setup and the CPU fallback of the
++    YOLO models.
++    """
++
++    _DEFAULT_DIM = 480
++
++    def _load_model(self) -> None:
++        import cv2
++        import numpy as np
++
++        names = self._read_class_names()
++        if self._config.labels:
++            species = parse_species(Path(self._config.labels).read_text(encoding="utf-8"))
++        else:
++            species = parse_species(DEFAULT_SPECIES)
++        species += [(label, {name}) for label, name in _NOT_ANIMAL.items()]
++        mapping = map_classes(names, species)
++        for i, (label, _) in enumerate(species):
++            if i not in mapping and label not in _NOT_ANIMAL:
++                logger.warning("%s: SpeciesNet has no class for %r in the species list", self.name, label)
++
++        self.classes = [label for label, _ in species]
++        self._mapping = np.array(mapping)
++        self.net = cv2.dnn.readNetFromONNX(self._config.weights)
++        self._setup_gpu(_cv2_version())
++
++    def _read_class_names(self) -> list[str]:
++        import ast
++
++        import onnx
++
++        model = onnx.load(self._config.weights)
++        meta = {prop.key: prop.value for prop in model.metadata_props}
++        if "names" not in meta:
++            raise ValueError(
++                f"{self.name}: {self._config.weights} has no class names in its metadata; "
++                "it was not made by the SpeciesNet export script"
++            )
++        names = ast.literal_eval(meta["names"])
++        return [names[i] for i in range(len(names))]
++
++    def _create_blob(self, image: "np.ndarray"):
++        import cv2
++
++        # Stretched, not letterboxed: that is how the classifier was trained.
++        size = (self.model_width, self.model_height)
++        return cv2.dnn.blobFromImage(
++            cv2.resize(image, size, interpolation=cv2.INTER_LINEAR), 1 / 255, size, (0, 0, 0), True, crop=False
++        )
++
++    def _forward_and_parse(self, blob, Width, Height, conf_threshold):
++        import numpy as np
++
++        self.net.setInput(blob)
++        scores = np.asarray(self.net.forward()).ravel()
++        if len(scores) != len(self._mapping):
++            raise ValueError(
++                f"{self.name}: the model returned {len(scores)} scores for {len(self._mapping)} class names"
++            )
++        top = int(scores.argmax())
++        listed = self._mapping >= 0
++        # "eastern gray squirrel" and "fox squirrel" both count for "squirrel".
++        sums = np.bincount(self._mapping[listed], weights=scores[listed], minlength=len(self.classes))
++        best = int(sums.argmax())
++        logger.debug(
++            "%s: best is %s %.2f, SpeciesNet's own top class is #%d %.2f",
++            self.name, self.classes[best], sums[best], top, scores[top],
++        )
++        if sums[best] < conf_threshold:
++            return [], [], []
++        return [best], [min(float(sums[best]), 1.0)], [[0, 0, Width, Height]]
++
++
++class SpeciesNetBackend(MLBackend):
++    """Finds animals with MegaDetector, names them with SpeciesNet.
++
++    ``weights`` is the classifier, ``config`` the detector and ``labels`` the
++    species list.  The last two default to ``megadetector.onnx`` and
++    ``species.txt`` next to the classifier; without a list
++    :data:`DEFAULT_SPECIES` applies.
++
++    ``min_confidence`` is how sure the detector must be that there is an animal.
++    ``options["species_min_confidence"]`` is how sure the classifier must be of
++    its name.
++    """
++
++    def __init__(self, config: ModelConfig) -> None:
++        self._config = config
++        weights = Path(config.weights or "")
++        name = config.name or "SpeciesNet"
++        species = config.labels
++        if not species and (weights.parent / SPECIES_FILE).is_file():
++            species = str(weights.parent / SPECIES_FILE)
++        self._detector = YoloOnnx(
++            config.model_copy(
++                update={
++                    "name": f"{name} detector",
++                    "weights": config.config or str(weights.parent / DETECTOR_FILE),
++                    "config": None,
++                    "labels": None,
++                }
++            )
++        )
++        self._classifier = _SpeciesClassifier(
++            config.model_copy(
++                update={
++                    "name": f"{name} classifier",
++                    "config": None,
++                    "labels": species,
++                    # The size in the config is the detector's.
++                    "model_width": None,
++                    "model_height": None,
++                    "min_confidence": float(
++                        config.options.get("species_min_confidence", SPECIES_MIN_CONFIDENCE)
++                    ),
++                }
++            )
++        )
++
++    @property
++    def name(self) -> str:
++        return self._config.name or "SpeciesNet"
++
++    @property
++    def is_loaded(self) -> bool:
++        return self._detector.is_loaded and self._classifier.is_loaded
++
++    @property
++    def processor(self) -> str:
++        """Where inference runs right now: ``cpu`` as soon as one of the two does."""
++        both = (self._detector.processor, self._classifier.processor)
++        return "cpu" if "cpu" in both else both[0]
++
++    def load(self) -> None:
++        self._detector.load()
++        if ANIMAL not in (self._detector.classes or []):
++            raise ValueError(
++                f"{self.name}: {self._detector._config.weights} has no class {ANIMAL!r}, "
++                "so it is not a MegaDetector model"
++            )
++        self._classifier.load()
++
++    def detect(self, image: "np.ndarray") -> list[Detection]:
++        if not self.is_loaded:
++            self.load()
++
++        # pyzm.serve gives a shallow copy of this backend the client's threshold.
++        detector = self._detector
++        if detector._config.min_confidence != self._config.min_confidence:
++            detector = copy.copy(detector)
++            detector._config = detector._config.model_copy(
++                update={"min_confidence": self._config.min_confidence}
++            )
++
++        height, width = image.shape[:2]
++        detections = []
++        for found in detector.detect(image):
++            if found.label != ANIMAL:
++                continue
++            box = BBox(
++                x1=max(0, found.bbox.x1), y1=max(0, found.bbox.y1),
++                x2=min(width, found.bbox.x2), y2=min(height, found.bbox.y2),
++            )
++            if box.x2 <= box.x1 or box.y2 <= box.y1:
++                continue
++            label, confidence = ANIMAL, found.confidence
++            named = self._classifier.detect(image[box.y1:box.y2, box.x1:box.x2])
++            if named:
++                label, confidence = named[0].label, named[0].confidence
++            if label in _NOT_ANIMAL:
++                logger.debug("%s: dropping an animal box, it is a %s (%.2f)", self.name, label, confidence)
++                continue
++            detections.append(
++                Detection(
++                    label=label, confidence=confidence, bbox=box,
++                    model_name=self.name, detection_type="object",
++                )
++            )
++        return detections
+diff --git a/pyzm/ml/detector.py b/pyzm/ml/detector.py
+index a8b5a1b..536c9f3 100644
+--- a/pyzm/ml/detector.py
++++ b/pyzm/ml/detector.py
+@@ -56,6 +56,17 @@ _WEIGHT_EXTS = {".weights", ".onnx", ".tflite"}
+ _LABEL_EXTS = {".names", ".txt", ".labels"}
+ 
+ 
++# SpeciesNet is two models in one directory. This one stands for both.
++_SPECIESNET_FILE = "speciesnet.onnx"
++
++
++def _weight_files(directory: Path) -> list[Path]:
++    """Return the model weight files in *directory*, one per model."""
++    files = [f for f in sorted(directory.iterdir()) if f.is_file() and f.suffix.lower() in _WEIGHT_EXTS]
++    speciesnet = [f for f in files if f.name == _SPECIESNET_FILE]
++    return speciesnet or files
++
++
+ def _find_file(directory: Path, ext: str) -> Path | None:
+     """Return the first file in *directory* matching the extension."""
+     for f in sorted(directory.iterdir()):
+@@ -82,6 +93,16 @@ def _model_config_from_file(
+     suffix = weights_path.suffix.lower()
+     name = weights_path.stem
+ 
++    if weights_path.name == _SPECIESNET_FILE:
++        # Its detector and species list are found next to it.
++        return ModelConfig(
++            name=name,
++            type=ModelType.OBJECT,
++            framework=ModelFramework.SPECIESNET,
++            processor=processor,
++            weights=str(weights_path),
++        )
++
+     if suffix == ".onnx":
+         return ModelConfig(
+             name=name,
+@@ -130,11 +151,10 @@ def _discover_models(
+     for entry in sorted(base_path.iterdir()):
+         if not entry.is_dir():
+             continue
+-        for f in sorted(entry.iterdir()):
+-            if f.is_file() and f.suffix.lower() in _WEIGHT_EXTS:
+-                mc = _model_config_from_file(f, entry, processor)
+-                logger.debug("Discovered model: %s (%s)", mc.name, f)
+-                models.append(mc)
++        for f in _weight_files(entry):
++            mc = _model_config_from_file(f, entry, processor)
++            logger.debug("Discovered model: %s (%s)", mc.name, f)
++            models.append(mc)
+ 
+     if not models:
+         logger.warning("No models found in %s", base_path)
+@@ -187,9 +207,8 @@ def _resolve_model_spec(
+     # 1. Direct directory match: e.g. "yolo11" -> base_path/yolo11/
+     candidate_dir = base_path / name
+     if candidate_dir.is_dir():
+-        for f in sorted(candidate_dir.iterdir()):
+-            if f.is_file() and f.suffix.lower() in _WEIGHT_EXTS:
+-                return _model_config_from_file(f, candidate_dir, processor)
++        for f in _weight_files(candidate_dir):
++            return _model_config_from_file(f, candidate_dir, processor)
+ 
+     # 2. File stem match across all subdirs: e.g. "yolo26s" -> ultralytics/yolo26s.onnx
+     if base_path.is_dir():
+diff --git a/pyzm/ml/pipeline.py b/pyzm/ml/pipeline.py
+index 713ee00..3a36ad5 100644
+--- a/pyzm/ml/pipeline.py
++++ b/pyzm/ml/pipeline.py
+@@ -47,6 +47,7 @@ _WEIGHTS_REQUIRED_FRAMEWORKS = frozenset({
+     ModelFramework.OPENCV,
+     ModelFramework.CORAL,
+     ModelFramework.FACE_TPU,
++    ModelFramework.SPECIESNET,
+ })
+ 
+ 
+@@ -117,6 +118,10 @@ def _create_backend(model_config: ModelConfig) -> MLBackend:
+         from pyzm.ml.backends.birdnet import BirdnetBackend
+         return BirdnetBackend(model_config)
+ 
++    if fw == ModelFramework.SPECIESNET:
++        from pyzm.ml.backends.speciesnet import SpeciesNetBackend
++        return SpeciesNetBackend(model_config)
++
+     raise ValueError(f"Unknown model framework: {fw}")
+ 
+ 
+@@ -131,6 +136,7 @@ REMOTE_CAPABLE_FRAMEWORKS = frozenset({
+     ModelFramework.CORAL,
+     ModelFramework.FACE_DLIB,
+     ModelFramework.FACE_TPU,
++    ModelFramework.SPECIESNET,
+ })
+ 
+ 
+diff --git a/pyzm/models/config.py b/pyzm/models/config.py
+index 6b4d89e..ee3093b 100644
+--- a/pyzm/models/config.py
++++ b/pyzm/models/config.py
+@@ -48,6 +48,7 @@ class ModelFramework(str, Enum):
+     VIRELAI = "virelai"
+     HOG = "hog"
+     BIRDNET = "birdnet"
++    SPECIESNET = "speciesnet"
+ 
+ 
+ class Processor(str, Enum):
+diff --git a/tests/test_ml/test_speciesnet.py b/tests/test_ml/test_speciesnet.py
+new file mode 100644
+index 0000000..24a7ad2
+--- /dev/null
++++ b/tests/test_ml/test_speciesnet.py
+@@ -0,0 +1,285 @@
++"""Tests for the SpeciesNet backend: a detector finds animals, a classifier names them.
++
++The classifier is a real, tiny ONNX file that OpenCV runs: it answers with the
++colour channel that is strongest in the cut-out.
++"""
++
++from __future__ import annotations
++
++import copy
++import logging
++from unittest.mock import MagicMock
++
++import numpy as np
++import pytest
++
++from pyzm.ml.backends.speciesnet import (
++    DEFAULT_SPECIES,
++    SpeciesNetBackend,
++    map_classes,
++    parse_species,
++)
++from pyzm.models.config import DetectorConfig, ModelConfig, ModelFramework, Processor
++from pyzm.models.detection import BBox, Detection
++
++RACCOON = "id1;mammalia;carnivora;procyonidae;procyon;lotor;northern raccoon"
++CURASSOW = "id2;aves;galliformes;cracidae;mitu;salvini;salvin's curassow"
++HUMAN = "id3;mammalia;primates;hominidae;homo;sapiens;human"
++GRAY = "id4;mammalia;rodentia;sciuridae;sciurus;carolinensis;eastern gray squirrel"
++FOX_SQ = "id5;mammalia;rodentia;sciuridae;sciurus;niger;eastern fox squirrel"
++MARMOT = "id6;mammalia;rodentia;sciuridae;marmota;monax;woodchuck"
++BLANK = "id7;;;;;;blank"
++
++# BGR, as OpenCV has them
++RED, GREEN, BLUE, BLACK = (0, 0, 255), (0, 255, 0), (255, 0, 0), (0, 0, 0)
++
++
++def _classifier_file(path, names, gain=10.0):
++    """Write a classifier with three classes: red, green and blue."""
++    onnx = pytest.importorskip("onnx")
++    from onnx import TensorProto, helper
++
++    graph = helper.make_graph(
++        [
++            helper.make_node("GlobalAveragePool", ["images"], ["mean"]),
++            helper.make_node("Flatten", ["mean"], ["flat"]),
++            helper.make_node("Mul", ["flat", "gain"], ["logits"]),
++            helper.make_node("Softmax", ["logits"], ["scores"], axis=-1),
++        ],
++        "colours",
++        [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 480, 480])],
++        [helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 3])],
++        [helper.make_tensor("gain", TensorProto.FLOAT, [1, 1], [gain])],
++    )
++    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
++    if names is not None:
++        helper.set_model_props(model, {"names": repr(dict(enumerate(names)))})
++    onnx.save(model, str(path))
++
++
++def _backend(tmp_path, found, names=(RACCOON, CURASSOW, HUMAN), species=None, gain=10.0, **config):
++    """A backend with a real classifier and a detector that reports *found*."""
++    _classifier_file(tmp_path / "speciesnet.onnx", names, gain)
++    if species is not None:
++        (tmp_path / "species.txt").write_text(species)
++    config.setdefault("name", "SpeciesNet")
++    backend = SpeciesNetBackend(
++        ModelConfig(
++            framework=ModelFramework.SPECIESNET, weights=str(tmp_path / "speciesnet.onnx"),
++            disable_locks=True, **config,
++        )
++    )
++    detector = MagicMock(is_loaded=True, processor="cpu", classes=["animal", "person", "vehicle"])
++    detector._config = backend._detector._config
++    detector.detect.return_value = [
++        Detection(label=label, confidence=conf, bbox=BBox(*box)) for label, conf, box in found
++    ]
++    backend._detector = detector
++    return backend
++
++
++def _picture(colour, box=(10, 20, 60, 80)):
++    image = np.full((100, 200, 3), 128, np.uint8)
++    image[box[1]:box[3], box[0]:box[2]] = colour
++    return image
++
++
++class TestSpeciesList:
++    def test_first_matching_line_wins(self):
++        species = parse_species("groundhog: marmota\nsquirrel: sciuridae\n")
++        assert map_classes([MARMOT, GRAY, FOX_SQ, RACCOON], species) == [0, 1, 1, -1]
++
++    def test_comments_blank_lines_and_bare_labels(self):
++        assert parse_species("# mine\n\nblank  # no names\nRaccoon: Procyon\n") == [
++            ("blank", {"blank"}), ("Raccoon", {"procyon"}),
++        ]
++
++    def test_only_whole_names_match(self):
++        # "fox" must not take the fox squirrel, nor "cat" anything with a cat in it
++        assert map_classes([FOX_SQ], parse_species("fox")) == [-1]
++
++    @pytest.mark.parametrize("text", ["", "# nothing\n", ": procyon\n"])
++    def test_unusable_list_is_an_error(self, text):
++        with pytest.raises(ValueError, match="species list"):
++            parse_species(text)
++
++    def test_default_list_keeps_look_alikes_apart(self):
++        species = parse_species(DEFAULT_SPECIES)
++        labels = [s[0] for s in species]
++
++        def label(text):
++            i = map_classes([text], species)[0]
++            return labels[i] if i >= 0 else None
++
++        assert label(MARMOT) == "groundhog"
++        assert label(GRAY) == "squirrel"
++        assert label("x;mammalia;carnivora;canidae;canis;latrans;coyote") == "coyote"
++        assert label("x;mammalia;carnivora;canidae;canis;familiaris;domestic dog") == "dog"
++        assert label("x;mammalia;carnivora;canidae;;;canine family") is None
++        assert label("x;mammalia;carnivora;canidae;vulpes;vulpes;red fox") == "fox"
++        assert label("x;mammalia;carnivora;canidae;urocyon;cinereoargenteus;gray fox") == "fox"
++        assert label("x;mammalia;carnivora;felidae;felis;catus;domestic cat") == "cat"
++        assert label("x;mammalia;diprotodontia;macropodidae;macropus;giganteus;eastern grey kangaroo") == "kangaroo"
++        assert label("x;mammalia;rodentia;heteromyidae;dipodomys;ordii;ord's kangaroo rat") is None
++        assert label("x;aves;galliformes;phasianidae;meleagris;gallopavo;wild turkey") == "turkey"
++        assert label(BLANK) is None
++        assert label(HUMAN) is None
++
++
++class TestDetect:
++    def test_names_the_animal_and_keeps_its_box(self, tmp_path):
++        backend = _backend(tmp_path, [("animal", 0.8, (10, 20, 60, 80))])
++        (d,) = backend.detect(_picture(RED))
++        assert (d.label, d.bbox.as_list(), d.model_name) == ("raccoon", [10, 20, 60, 80], "SpeciesNet")
++        assert d.confidence > 0.9
++
++    def test_each_animal_gets_its_own_name(self, tmp_path):
++        image = _picture(RED)
++        image[20:80, 100:150] = GREEN
++        backend = _backend(tmp_path, [("animal", 0.8, (10, 20, 60, 80)), ("animal", 0.7, (100, 20, 150, 80))],
++                           species="raccoon: procyon\ncurassow: mitu\n")
++        assert [d.label for d in backend.detect(image)] == ["raccoon", "curassow"]
++
++    def test_unsure_is_animal_with_the_detectors_confidence(self, tmp_path):
++        backend = _backend(tmp_path, [("animal", 0.8, (10, 20, 60, 80))])
++        (d,) = backend.detect(_picture(BLACK))
++        assert (d.label, d.confidence) == ("animal", 0.8)
++
++    def test_species_not_on_the_list_is_animal(self, tmp_path):
++        backend = _backend(tmp_path, [("animal", 0.8, (10, 20, 60, 80))], species="raccoon: procyon\n")
++        (d,) = backend.detect(_picture(GREEN))
++        assert (d.label, d.confidence) == ("animal", 0.8)
++
++    def test_scores_of_one_label_add_up(self, tmp_path):
++        """Torn between two squirrels it is still sure that it is a squirrel."""
++        backend = _backend(tmp_path, [("animal", 0.8, (10, 20, 60, 80))], names=(GRAY, FOX_SQ, HUMAN))
++        yellow = (0, 255, 255)
++        (d,) = backend.detect(_picture(yellow))
++        assert d.label == "squirrel"
++        assert 0.9 < d.confidence <= 1.0
++
++    def test_a_human_is_not_an_animal(self, tmp_path):
++        backend = _backend(tmp_path, [("animal", 0.5, (10, 20, 60, 80))])
++        assert backend.detect(_picture(BLUE)) == []
++
++    def test_the_detectors_own_people_and_cars_are_left_out(self, tmp_path):
++        backend = _backend(tmp_path, [("person", 0.9, (10, 20, 60, 80)), ("vehicle", 0.9, (10, 20, 60, 80))])
++        assert backend.detect(_picture(RED)) == []
++
++    def test_box_is_cut_to_the_picture(self, tmp_path):
++        backend = _backend(tmp_path, [("animal", 0.8, (-5, -5, 250, 120)), ("animal", 0.8, (205, 10, 230, 40))])
++        assert [d.bbox.as_list() for d in backend.detect(_picture(RED))] == [[0, 0, 200, 100]]
++
++    def test_species_min_confidence(self, tmp_path):
++        found = [("animal", 0.8, (10, 20, 60, 80))]
++        # e^1 / (e^1 + 2) = 0.58
++        assert _backend(tmp_path, found, gain=1.0).detect(_picture(RED))[0].label == "animal"
++        lower = _backend(tmp_path, found, gain=1.0, options={"species_min_confidence": 0.5})
++        assert lower.detect(_picture(RED))[0].label == "raccoon"
++
++    def test_a_copy_with_another_threshold_leaves_the_original_alone(self, tmp_path):
++        """pyzm.serve copies the backend to apply the client's min_confidence."""
++        backend = _backend(tmp_path, [("animal", 0.8, (10, 20, 60, 80))], min_confidence=0.3)
++        original = backend._detector
++        copied = copy.copy(backend)
++        copied._config = backend._config.model_copy(update={"min_confidence": 0.6})
++        assert copied.detect(_picture(RED))[0].label == "raccoon"
++        assert backend._detector is original
++        assert original._config.min_confidence == 0.3
++
++
++class TestLoading:
++    def test_files_next_to_the_classifier_are_the_default(self, tmp_path):
++        (tmp_path / "species.txt").write_text("raccoon: procyon\n")
++        backend = SpeciesNetBackend(ModelConfig(name="S", weights=str(tmp_path / "speciesnet.onnx"), model_width=640))
++        assert backend._detector._config.weights == str(tmp_path / "megadetector.onnx")
++        assert backend._detector.model_width == 640
++        assert backend._classifier._config.labels == str(tmp_path / "species.txt")
++        assert backend._classifier.model_width == 480
++
++    def test_configured_files_win(self, tmp_path):
++        backend = SpeciesNetBackend(
++            ModelConfig(name="S", weights="/m/speciesnet.onnx", config="/m/larch.onnx", labels="/m/mine.txt")
++        )
++        assert backend._detector._config.weights == "/m/larch.onnx"
++        assert backend._classifier._config.labels == "/m/mine.txt"
++
++    def test_a_detector_without_animals_is_refused(self, tmp_path):
++        backend = _backend(tmp_path, [])
++        backend._detector.classes = ["person", "car"]
++        with pytest.raises(ValueError, match="not a MegaDetector model"):
++            backend.load()
++
++    def test_a_classifier_without_names_is_refused(self, tmp_path):
++        backend = _backend(tmp_path, [], names=None)
++        with pytest.raises(ValueError, match="no class names"):
++            backend.load()
++
++    def test_a_label_that_matches_nothing_is_reported(self, tmp_path, caplog):
++        backend = _backend(tmp_path, [], species="raccoon: procyon\nunicorn\n")
++        with caplog.at_level(logging.WARNING, logger="pyzm.ml"):
++            backend.load()
++        assert [r.getMessage() for r in caplog.records if "no class for" in r.getMessage()] == [
++            "SpeciesNet classifier: SpeciesNet has no class for 'unicorn' in the species list"
++        ]
++
++    @pytest.mark.parametrize(
++        "detector,classifier,expected", [("gpu", "gpu", "gpu"), ("cpu", "gpu", "cpu"), ("gpu", "cpu", "cpu")]
++    )
++    def test_processor_is_cpu_if_either_model_is(self, tmp_path, detector, classifier, expected):
++        backend = _backend(tmp_path, [], processor=Processor.GPU)
++        backend._detector.processor = detector
++        backend._classifier.processor = classifier
++        assert backend.processor == expected
++
++
++class TestWiring:
++    def _model_dir(self, base):
++        d = base / "speciesnet"
++        d.mkdir()
++        for name in ("megadetector.onnx", "speciesnet.onnx"):
++            (d / name).touch()
++        return d
++
++    def test_server_loads_the_directory_by_name(self, tmp_path):
++        from pyzm.ml.detector import Detector
++
++        d = self._model_dir(tmp_path)
++        (mc,) = Detector(models=["Wildlife=speciesnet"], base_path=tmp_path, processor="gpu")._config.models
++        assert (mc.name, mc.framework, mc.processor) == ("Wildlife", ModelFramework.SPECIESNET, Processor.GPU)
++        assert mc.weights == str(d / "speciesnet.onnx")
++
++    def test_discovery_lists_it_once(self, tmp_path):
++        from pyzm.ml.detector import _discover_models
++
++        self._model_dir(tmp_path)
++        (tmp_path / "ultralytics").mkdir()
++        for name in ("yolo26m.onnx", "yolo26s.onnx"):
++            (tmp_path / "ultralytics" / name).touch()
++        assert [m.name for m in _discover_models(tmp_path)] == ["speciesnet", "yolo26m", "yolo26s"]
++
++    def _config(self):
++        return DetectorConfig.from_dict({
++            "general": {"model_sequence": "object"},
++            "object": {
++                "general": {"pattern": ".*"},
++                "sequence": [{
++                    "name": "SpeciesNet", "enabled": "yes", "object_framework": "speciesnet",
++                    "object_weights": "/m/speciesnet.onnx", "species_min_confidence": 0.7,
++                }],
++            },
++        })
++
++    def test_ml_sequence(self):
++        from pyzm.ml.pipeline import _create_backend
++
++        backend = _create_backend(self._config().models[0])
++        assert isinstance(backend, SpeciesNetBackend)
++        assert backend._classifier._config.min_confidence == 0.7
++
++    def test_it_can_run_on_the_gateway(self):
++        from pyzm.ml.pipeline import ModelPipeline
++        from pyzm.ml.remote import RemoteInferenceBackend
++
++        pipeline = ModelPipeline(self._config(), gateway_client=MagicMock())
++        assert isinstance(pipeline._make_backend(self._config().models[0]), RemoteInferenceBackend)
