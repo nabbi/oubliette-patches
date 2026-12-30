@@ -1,0 +1,571 @@
+From: Nic Boet <nic@boet.cc>
+Subject: one box per animal next to SpeciesNet
+
+With "union", SpeciesNet and YOLO each box the same animal, often under two
+names. merge_overlap joins them, merge_keep lets a YOLO label win over names
+SpeciesNet gets wrong. Both are off by default.
+
+Applies on top of pyzm-2.5.12-speciesnet.patch, which sorts before it.
+Upstream: second commit of https://github.com/ZoneMinder/pyzmNg/pull/127
+
+diff --git a/docs/guide/detection.rst b/docs/guide/detection.rst
+index dd0946b..5e25ef7 100644
+--- a/docs/guide/detection.rst
++++ b/docs/guide/detection.rst
+@@ -245,7 +245,7 @@ stops at the first model that finds something:
+    ml_sequence:
+      object:
+        general:
+-         pattern: "^(person|car|dog|cat|animal|deer|raccoon|coyote)$"
++         pattern: "^(person|car|dog|cat|animal|deer|raccoon|coyote|wolf|fox)$"
+          same_model_sequence_strategy: union
+        sequence:
+          - name: YOLO ONNX
+@@ -258,8 +258,37 @@ stops at the first model that finds something:
+            object_min_confidence: 0.4
+            object_processor: gpu
+ 
+-``union`` keeps what both models find, so an animal can have two labels: YOLO may
+-call a coyote ``dog`` or ``cat``, and that label stays next to ``coyote``.
++``union`` keeps what both models find, so an animal can have two boxes: YOLO may
++call a coyote ``dog`` or ``cat``, and that box stays on top of ``coyote``.  Set
++``merge_overlap`` to get one box per animal:
++
++.. code-block:: yaml
++
++   ml_sequence:
++     object:
++       general:
++         same_model_sequence_strategy: union
++         merge_overlap: 0.5
++         merge_keep:
++           dog: [coyote, wolf]
++
++* ``merge_overlap`` is how much of the area the two boxes cover together they must
++  share, as ``0.5`` or ``"50%"``.  It is off by default.  Two animals side by side
++  share far less than two boxes of one animal, so ``0.5`` is a good start.
++  It needs ``union``, and a name of its own for each model.
++* ``pattern`` and zones come first.  A name the pattern leaves out is gone before
++  the merge, and the other model's ``dog`` stays.
++* SpeciesNet's box stays, with its name.  If it only says ``animal``, the box gets
++  the other model's label, for example ``cat``.
++* A model's second box on the same spot counts as a second animal and stays.
++* ``merge_keep`` is optional: here a ``dog`` from the other model beats ``coyote``
++  and ``wolf``.  Use it where a pet is mistaken for its wild relatives.  A real
++  coyote that the other model calls ``dog`` is then a ``dog`` too, however unsure
++  that model is, so set it only for the cameras that need it.
++* Only the ten animals YOLO knows are merged, and a label both models give.  A
++  person or a car is never merged, however much it overlaps an animal.
++* The boxes are joined after ``frame_strategy`` has picked the frame, so the
++  setting does not change which frame that is.  Each merge is in the debug log.
+ 
+ ``pyzm.serve`` loads the directory by its name: ``--models "SpeciesNet=speciesnet"``.
+ 
+diff --git a/docs/guide/serve.rst b/docs/guide/serve.rst
+index c4c3092..b20eeec 100644
+--- a/docs/guide/serve.rst
++++ b/docs/guide/serve.rst
+@@ -506,7 +506,8 @@ returned detections, so it is identical local and remote:
+ - ``min_confidence`` (sent on the ``/infer`` call and applied in place of the
+   value this server loaded the model with)
+ - ``pattern``, zones (including ``zone_match_strategy``), ``max_detection_size``
+-- ``model_sequence``, ``same_model_sequence_strategy``, ``frame_strategy``
++- ``model_sequence``, ``same_model_sequence_strategy``, ``frame_strategy``,
++  ``merge_overlap``, ``merge_keep``
+ - past-detection filtering and ``pre_existing_labels`` gating
+ 
+ **The server owns the machine** -- never sent by the client, never derived from
+diff --git a/pyzm/ml/detector.py b/pyzm/ml/detector.py
+index 17fc24e..361e08f 100644
+--- a/pyzm/ml/detector.py
++++ b/pyzm/ml/detector.py
+@@ -419,13 +419,13 @@ class Detector:
+             image = self._load_image(input)
+             result = pipeline.run(image, zones=zones)
+             result.frame_id = "single"
+-            return result
++            return self._merge(result)
+ 
+         # Single numpy array
+         if isinstance(input, np.ndarray):
+             result = pipeline.run(input, zones=zones)
+             result.frame_id = "single"
+-            return result
++            return self._merge(result)
+ 
+         # Multiple frames: list of (frame_id, image) tuples
+         if isinstance(input, list):
+@@ -670,7 +670,7 @@ class Detector:
+         for r in results[1:]:
+             if _is_better(r, best, strategy):
+                 best = r
+-        return best
++        return self._merge(best)
+ 
+     # -- class methods --------------------------------------------------------
+ 
+@@ -842,6 +842,16 @@ class Detector:
+ 
+     # -- multi-frame logic ----------------------------------------------------
+ 
++    def _merge(self, result: DetectionResult) -> DetectionResult:
++        """Join double boxes in the result that was picked.
++
++        Not per frame: ``most_models`` and ``most`` count what the models found.
++        """
++        from pyzm.ml.merge import merge_animals
++
++        result.detections = merge_animals(result.detections, self._config)
++        return result
++
+     def _detect_multi_frame(
+         self,
+         frames: list[tuple[int | str, "np.ndarray"]],
+@@ -879,7 +889,7 @@ class Detector:
+                 # Short-circuit for 'first' / 'first_new' strategies
+                 if strategy in (FrameStrategy.FIRST, FrameStrategy.FIRST_NEW) and result.matched:
+                     logger.debug("Frame strategy %r: returning frame %s", strategy.value, frame_id)
+-                    return result
++                    return self._merge(result)
+ 
+             if not all_results:
+                 return DetectionResult()
+@@ -890,7 +900,7 @@ class Detector:
+                 if _is_better(result, best, strategy):
+                     best = result
+ 
+-            return best
++            return self._merge(best)
+         finally:
+             for backend in locked_backends:
+                 backend.release_lock()
+diff --git a/pyzm/ml/merge.py b/pyzm/ml/merge.py
+new file mode 100644
+index 0000000..389b024
+--- /dev/null
++++ b/pyzm/ml/merge.py
+@@ -0,0 +1,80 @@
++"""One box per animal when SpeciesNet runs next to an object model.
++
++Both find the same animals, so ``union`` returns two boxes for one: SpeciesNet's
++``deer`` and, on the same spot, YOLO's ``dog``.  :func:`merge_animals` joins them.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import logging
++
++from pyzm.models.config import DetectorConfig, ModelFramework
++from pyzm.models.detection import BBox, Detection
++
++logger = logging.getLogger("pyzm.ml")
++
++#: The animals of the COCO models.  Anything else such a model finds, a person
++#: above all, is never merged into an animal.
++_COCO_ANIMALS = frozenset({
++    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
++})
++#: SpeciesNet's label for an animal it cannot name.
++_UNNAMED = "animal"
++
++
++def overlap(a: BBox, b: BBox) -> float:
++    """Return the area two boxes share, as a part of the area they cover together."""
++    width = min(a.x2, b.x2) - max(a.x1, b.x1)
++    height = min(a.y2, b.y2) - max(a.y1, b.y1)
++    if width <= 0 or height <= 0:
++        return 0.0
++    shared = width * height
++    return shared / (a.area + b.area - shared)
++
++
++def merge_animals(detections: list[Detection], config: DetectorConfig) -> list[Detection]:
++    """Join the boxes that SpeciesNet and another model put on the same animal.
++
++    SpeciesNet's box stays.  Its name does too, unless it is only ``animal`` or
++    ``merge_keep`` lets the other model's label win over it.  Off unless
++    ``merge_overlap`` is set.
++    """
++    if config.merge_overlap is None:
++        return detections
++    namers = {
++        name
++        for mc in config.models if mc.framework == ModelFramework.SPECIESNET
++        for name in (mc.name, "SpeciesNet", mc.framework.value)
++    }
++    animals = [i for i, d in enumerate(detections) if d.model_name in namers]
++
++    pairs = sorted(
++        (
++            (overlap(detections[i].bbox, other.bbox), i, j)
++            for i in animals for j, other in enumerate(detections)
++            if j not in animals and (other.label in _COCO_ANIMALS or other.label == detections[i].label)
++        ),
++        reverse=True,
++    )
++    merged = list(detections)
++    dropped: set[int] = set()
++    # A model has one box per animal, so its second box on this spot is a second animal.
++    taken: set[tuple[int, str]] = set()
++    given: dict[int, float] = {}  # how sure the other model was of a label it gave
++    for share, i, j in pairs:
++        animal, other = detections[i], detections[j]
++        if share < config.merge_overlap or j in dropped or (i, other.model_name) in taken:
++            continue
++        dropped.add(j)
++        taken.add((i, other.model_name))
++        wins = animal.label == _UNNAMED or animal.label in config.merge_keep.get(other.label, [])
++        if wins and other.confidence > given.get(i, 0.0):
++            given[i] = other.confidence
++            merged[i] = dataclasses.replace(other, bbox=animal.bbox)
++        logger.debug(
++            "merge: %s:%.0f%% and %s:%.0f%% overlap by %.0f%%, now %s",
++            animal.label, animal.confidence * 100, other.label, other.confidence * 100,
++            share * 100, merged[i].label,
++        )
++    return [d for j, d in enumerate(merged) if j not in dropped]
+diff --git a/pyzm/models/config.py b/pyzm/models/config.py
+index e815b77..623a1d4 100644
+--- a/pyzm/models/config.py
++++ b/pyzm/models/config.py
+@@ -229,6 +229,10 @@ class DetectorConfig(BaseModel):
+     pattern: str = ".*"
+     zone_match_strategy: ZoneMatchStrategy = ZoneMatchStrategy.ANY_MATCHING
+ 
++    # One box per animal, see pyzm.ml.merge.  None = off.
++    merge_overlap: float | None = Field(default=None, gt=0, le=1)
++    merge_keep: dict[str, list[str]] = Field(default_factory=dict)
++
+     # Past-detection matching
+     match_past_detections: bool = False
+     past_det_max_diff_area: str = "5%"
+@@ -291,6 +295,15 @@ class DetectorConfig(BaseModel):
+         strategy = MatchStrategy(general.get("same_model_sequence_strategy", "first"))
+         frame_strat = FrameStrategy(general.get("frame_strategy", "most_models"))
+ 
++        object_general = (ml_options.get("object") or {}).get("general") or {}
++        merge_overlap = _merge_overlap(object_general.get("merge_overlap"))
++        merge_keep = _merge_keep(object_general.get("merge_keep"))
++        if merge_keep and merge_overlap is None:
++            logger.warning("merge_keep does nothing without merge_overlap")
++        for key in ("merge_overlap", "merge_keep"):
++            if key in general:
++                logger.warning("general.%s has no effect; move it to object.general", key)
++
+         # Per-label past-detection area overrides: car_past_det_max_diff_area, etc.
+         label_area_overrides: dict[str, str] = {}
+         for k, v in general.items():
+@@ -307,6 +320,8 @@ class DetectorConfig(BaseModel):
+             zone_match_strategy=ZoneMatchStrategy(
+                 general.get("zone_match_strategy", ZoneMatchStrategy.ANY_MATCHING.value)
+             ),
++            merge_overlap=merge_overlap,
++            merge_keep=merge_keep,
+             match_past_detections=_bool(general.get("match_past_detections")),
+             past_det_max_diff_area=general.get("past_det_max_diff_area", "5%"),
+             past_det_max_diff_area_labels=label_area_overrides,
+@@ -318,6 +333,39 @@ class DetectorConfig(BaseModel):
+         )
+ 
+ 
++def _merge_overlap(value: Any) -> float | None:
++    """Read ``merge_overlap``: ``0.5`` or ``"50%"``.  Unset, ``no`` and ``0`` are off.
++
++    A value that makes no sense is off too: two boxes are better than no detection.
++    """
++    text = str(value).strip().lower()
++    if text in ("none", "", "no", "false", "off"):
++        return None
++    try:
++        share = float(text[:-1]) / 100 if text.endswith("%") else float(text)
++    except ValueError:
++        share = -1.0
++    if share == 0:
++        return None
++    if not 0 < share <= 1:
++        logger.error("merge_overlap: %r is not a share such as 0.5 or 50%%, boxes are not merged", value)
++        return None
++    return share
++
++
++def _merge_keep(value: Any) -> dict[str, list[str]]:
++    """Read ``merge_keep``: per label of the other model, the SpeciesNet names it beats."""
++    if not value:
++        return {}
++    if not isinstance(value, dict):
++        logger.error("merge_keep: %r is not a mapping such as {dog: [coyote]}, ignored", value)
++        return {}
++    return {
++        str(label): [str(n) for n in (names if isinstance(names, list) else [names])]
++        for label, names in value.items()
++    }
++
++
+ def _build_type_overrides(section_general: dict[str, Any]) -> TypeOverrides | None:
+     """Build a :class:`TypeOverrides` from keys found in *section_general*.
+ 
+diff --git a/tests/test_ml/test_merge.py b/tests/test_ml/test_merge.py
+new file mode 100644
+index 0000000..25b58b3
+--- /dev/null
++++ b/tests/test_ml/test_merge.py
+@@ -0,0 +1,258 @@
++"""Tests for joining the boxes SpeciesNet and an object model put on one animal."""
++
++from __future__ import annotations
++
++import logging
++from unittest.mock import MagicMock, patch
++
++import numpy as np
++import pytest
++
++from pyzm.ml.detector import Detector
++from pyzm.ml.merge import merge_animals, overlap
++from pyzm.models.config import DetectorConfig, FrameStrategy, MatchStrategy, ModelConfig, ModelFramework
++from pyzm.models.detection import BBox, Detection
++
++SPOT = (100, 100, 200, 200)
++NEAR = (105, 100, 205, 200)  # shares 90% with SPOT
++APART = (180, 100, 280, 200)  # shares 11% with SPOT
++
++
++def _sn(label, box=SPOT, conf=0.9):
++    return Detection(label=label, confidence=conf, bbox=BBox(*box), model_name="Wildlife")
++
++
++def _yolo(label, box=NEAR, conf=0.7, model="YOLO"):
++    return Detection(label=label, confidence=conf, bbox=BBox(*box), model_name=model)
++
++
++def _config(**kwargs):
++    kwargs.setdefault("merge_overlap", 0.5)
++    return DetectorConfig(
++        models=[
++            ModelConfig(name="Wildlife", framework=ModelFramework.SPECIESNET),
++            ModelConfig(name="YOLO"),
++        ],
++        match_strategy=MatchStrategy.UNION, **kwargs,
++    )
++
++
++def _merged(detections, **kwargs):
++    return [(d.label, tuple(d.bbox.as_list())) for d in merge_animals(detections, _config(**kwargs))]
++
++
++def test_overlap():
++    assert overlap(BBox(0, 0, 10, 10), BBox(0, 0, 10, 10)) == 1
++    assert overlap(BBox(0, 0, 10, 10), BBox(0, 0, 10, 5)) == 0.5
++    assert overlap(BBox(0, 0, 10, 10), BBox(10, 0, 20, 10)) == 0
++    assert overlap(BBox(0, 0, 10, 10), BBox(30, 30, 40, 40)) == 0
++
++
++def test_the_species_name_and_its_box_stay():
++    assert _merged([_sn("coyote"), _yolo("dog")]) == [("coyote", SPOT)]
++
++
++def test_the_order_of_the_models_does_not_matter():
++    assert _merged([_yolo("dog"), _sn("coyote")]) == [("coyote", SPOT)]
++
++
++def test_an_unnamed_animal_gets_the_other_name_and_confidence():
++    (result,) = merge_animals([_sn("animal"), _yolo("cat", conf=0.6)], _config())
++    assert (result.label, result.confidence, result.bbox) == ("cat", 0.6, BBox(*SPOT))
++
++
++def test_an_unnamed_animal_gets_the_surest_of_two_names():
++    found = [
++        _sn("animal"), _yolo("cat", conf=0.4), _yolo("dog", conf=0.8, model="B"), _yolo("bear", conf=0.5, model="C"),
++    ]
++    assert _merged(found) == [("dog", SPOT)]
++
++
++@pytest.mark.parametrize("label", ["person", "car", "truck", "suitcase"])
++def test_other_objects_are_never_merged(label):
++    assert _merged([_sn("animal"), _yolo(label, SPOT)]) == [("animal", SPOT), (label, SPOT)]
++
++
++def test_a_label_both_models_give_is_merged():
++    assert _merged([_sn("deer"), _yolo("deer")]) == [("deer", SPOT)]
++
++
++def test_animals_side_by_side_stay_apart():
++    assert _merged([_sn("deer"), _yolo("dog", APART)]) == [("deer", SPOT), ("dog", APART)]
++
++
++def test_boxes_of_the_same_model_are_not_merged():
++    assert len(_merged([_sn("deer"), _sn("deer", NEAR)])) == 2
++    assert len(_merged([_yolo("dog"), _yolo("cat")])) == 2
++
++
++def test_a_box_is_merged_into_the_closest_animal():
++    left, right = (100, 100, 200, 200), (140, 100, 240, 200)
++    found = [_sn("animal", left), _sn("animal", right), _yolo("cat", (135, 100, 235, 200))]
++    assert _merged(found, merge_overlap=0.3) == [("animal", left), ("cat", right)]
++
++
++def test_two_animals_under_one_box_both_stay():
++    left, right = (100, 100, 210, 200), (195, 100, 300, 200)
++    found = [_sn("cow", (100, 100, 300, 200)), _yolo("cow", left), _yolo("cow", right)]
++    assert _merged(found) == [("cow", (100, 100, 300, 200)), ("cow", right)]
++
++
++def test_other_objects_stay_when_there_is_no_animal():
++    assert _merged([_yolo("person"), _yolo("dog", APART)]) == [("person", NEAR), ("dog", APART)]
++
++
++def test_merge_keep_lets_the_dog_win_over_the_names_listed():
++    keep = {"dog": ["coyote", "wolf"]}
++    assert _merged([_sn("coyote"), _yolo("dog")], merge_keep=keep) == [("dog", SPOT)]
++    assert _merged([_sn("fox"), _yolo("dog")], merge_keep=keep) == [("fox", SPOT)]
++    assert _merged([_sn("coyote"), _yolo("cat")], merge_keep=keep) == [("coyote", SPOT)]
++
++
++def test_off_by_default():
++    assert DetectorConfig().merge_overlap is None
++    assert len(_merged([_sn("coyote"), _yolo("dog")], merge_overlap=None)) == 2
++
++
++@pytest.mark.parametrize("name", ["SpeciesNet", "speciesnet"])
++def test_a_speciesnet_model_without_a_name(name):
++    """Its backend calls itself SpeciesNet, the gateway client speciesnet."""
++    config = DetectorConfig(models=[ModelConfig(framework=ModelFramework.SPECIESNET)], merge_overlap=0.5)
++    deer = Detection(label="deer", confidence=0.9, bbox=BBox(*SPOT), model_name=name)
++    assert merge_animals([deer, _yolo("dog")], config) == [deer]
++
++
++def test_nothing_to_merge_without_speciesnet():
++    config = DetectorConfig(models=[ModelConfig(name="YOLO")], merge_overlap=0.5)
++    assert len(merge_animals([_yolo("dog"), _yolo("cat", SPOT)], config)) == 2
++
++
++def test_the_merge_is_logged(caplog):
++    with caplog.at_level(logging.DEBUG, logger="pyzm.ml"):
++        _merged([_sn("coyote"), _yolo("dog")])
++    assert "coyote:90% and dog:70% overlap by 90%, now coyote" in caplog.text
++
++
++@pytest.mark.parametrize(
++    ("value", "share"),
++    [(0.5, 0.5), ("0.5", 0.5), ("50%", 0.5), (1, 1), (None, None), ("no", None), (False, None), (0, None)],
++)
++def test_merge_overlap_values(value, share, caplog):
++    config = DetectorConfig.from_dict({"object": {"general": {"merge_overlap": value}}})
++    assert config.merge_overlap == share
++    assert not caplog.records
++
++
++@pytest.mark.parametrize("value", ["half", 50, -1, True, "nan"])
++def test_a_wrong_merge_overlap_is_reported_and_off(value, caplog):
++    config = DetectorConfig.from_dict({"object": {"general": {"merge_overlap": value}}})
++    assert config.merge_overlap is None
++    assert "merge_overlap" in caplog.text
++
++
++def test_merge_keep_from_the_object_section():
++    section = {"general": {"merge_overlap": 0.6, "merge_keep": {"dog": ["wolf"], "cat": "bobcat"}}}
++    config = DetectorConfig.from_dict({"object": section})
++    assert (config.merge_overlap, config.merge_keep) == (0.6, {"dog": ["wolf"], "cat": ["bobcat"]})
++
++
++def test_merge_keep_alone_is_reported(caplog):
++    DetectorConfig.from_dict({"object": {"general": {"merge_keep": {"dog": ["wolf"]}}}})
++    assert "does nothing without merge_overlap" in caplog.text
++
++
++@pytest.mark.parametrize("key", ["merge_overlap", "merge_keep"])
++def test_a_setting_in_the_wrong_section_is_reported(key, caplog):
++    assert DetectorConfig.from_dict({"general": {key: 0.5}}).merge_overlap is None
++    assert f"general.{key} has no effect" in caplog.text
++
++
++def test_an_empty_object_section_that_is_not_used():
++    config = DetectorConfig.from_dict({"general": {"model_sequence": "face"}, "object": None})
++    assert config.merge_overlap is None
++
++
++@pytest.mark.parametrize("value", [0, -1, 50])
++def test_a_wrong_merge_overlap_in_python_is_refused(value):
++    with pytest.raises(ValueError, match="merge_overlap"):
++        DetectorConfig(merge_overlap=value)
++
++
++def test_a_wrong_merge_keep_is_reported_and_ignored(caplog):
++    config = DetectorConfig.from_dict({"object": {"general": {"merge_keep": ["dog"]}}})
++    assert config.merge_keep == {}
++    assert "merge_keep" in caplog.text
++
++
++# -- through the Detector ------------------------------------------------------
++
++def _detector(speciesnet, yolo, **kwargs):
++    """A detector whose two models answer with the given results, one per frame."""
++    from pyzm.ml.pipeline import ModelPipeline
++
++    config = _config(**kwargs)
++    detector = Detector(config=config)
++    pipeline = ModelPipeline(config)
++    for mc, answers in zip(config.models, (speciesnet, yolo)):
++        backend = MagicMock(needs_exclusive_lock=False)
++        backend.name = mc.name
++        backend.detect.side_effect = answers
++        pipeline._backends.append((mc, backend))
++    pipeline._loaded = True
++    detector._pipeline = pipeline
++    return detector
++
++
++IMAGE = np.zeros((480, 640, 3), dtype=np.uint8)
++
++
++def test_detect_merges_a_single_image():
++    result = _detector([[_sn("coyote")]], [[_yolo("dog")]]).detect(IMAGE)
++    assert result.labels == ["coyote"]
++
++
++def test_detect_merges_an_image_file(tmp_path):
++    cv2 = pytest.importorskip("cv2")
++    path = str(tmp_path / "a.png")
++    cv2.imwrite(path, IMAGE)
++    assert _detector([[_sn("coyote")]], [[_yolo("dog")]]).detect(path).labels == ["coyote"]
++
++
++def test_a_name_the_pattern_drops_leaves_the_other_box():
++    detector = _detector([[_sn("coyote")]], [[_yolo("dog")]], pattern="^dog$")
++    assert detector.detect(IMAGE).labels == ["dog"]
++
++
++def test_most_models_still_prefers_the_frame_both_models_agree_on():
++    detector = _detector([[_sn("deer", conf=0.95)], [_sn("deer", conf=0.6)]], [[], [_yolo("dog", conf=0.3)]])
++    result = detector.detect([("one", IMAGE), ("both", IMAGE)])
++    assert (result.frame_id, result.labels) == ("both", ["deer"])
++
++
++def test_the_first_strategy_merges_too():
++    detector = _detector([[_sn("deer")]], [[_yolo("dog")]], frame_strategy=FrameStrategy.FIRST)
++    assert detector.detect([("one", IMAGE), ("two", IMAGE)]).labels == ["deer"]
++
++
++def test_url_mode_merges_what_the_gateway_found():
++    """The way the hook calls ``pyzm.serve``: the gateway fetches the frame itself."""
++    from pyzm.models.config import StreamConfig
++
++    found = {"Wildlife": ("coyote", SPOT), "YOLO": ("dog", NEAR)}
++
++    def post(url, data=None, **_):
++        label, box = found[data["name"]]
++        detection = {
++            "label": label, "confidence": 0.9, "box": list(box), "type": "object",
++            "model_name": data["name"],
++        }
++        response = MagicMock(status_code=200)
++        response.json.return_value = {"detections": [detection]}
++        return response
++
++    detector = Detector(config=_config(), gateway="http://gpu:5000", gateway_mode="url")
++    zm = MagicMock()
++    zm.monitor.return_value = MagicMock(width=640, height=480)
++    with patch("requests.post", side_effect=post):
++        result = detector.detect_event(zm, 1, stream_config=StreamConfig(frame_set=["snapshot"]))
++    assert result.labels == ["coyote"]

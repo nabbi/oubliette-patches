@@ -49,7 +49,7 @@ Drop it when the overlay bumps to a fork tag that includes it.
 `dev-python/pyzm/pyzm-2.5.12-speciesnet.patch` adds a `speciesnet` framework to
 pyzm. MegaDetector finds the animals and Google's SpeciesNet classifier names
 them, both as ONNX models in OpenCV, on the CPU or the GPU. It applies on top of
-the patches in the overlay's `pyzm-2.5.12-r3`. Not sent upstream.
+the patches in the overlay's `pyzm-2.5.12-r3`. Upstream: ZoneMinder/pyzmNg#127.
 
 The models are not included. `export-speciesnet.py` in the same directory
 downloads and converts them; its first lines say how to run it. Copy the
@@ -57,5 +57,11 @@ result to `/var/lib/zmeventnotification/models/speciesnet/` and add
 `"SpeciesNet=speciesnet"` to `models:` in `/etc/zm/pyzm-serve.yml`. The hook's
 side is in `docs/guide/detection.rst`, which the patch extends.
 
-The directory is unversioned on purpose: a pyzm bump the patch no longer
-applies to fails to build rather than silently dropping the feature.
+`dev-python/pyzm/pyzm-2.5.12-union-merge.patch` goes on top of it. With the
+`union` strategy both models box the same animal; `merge_overlap: 0.5` under
+`ml_sequence: object: general:` in `/etc/zm/objectconfig.yml` joins the two.
+Optional, per camera under `monitors:`: `merge_keep: {dog: [coyote, wolf]}` lets
+YOLO's `dog` win where SpeciesNet takes a dog for a coyote. Off by default.
+
+The directory is unversioned on purpose: a pyzm bump the patches no longer
+apply to fails to build rather than silently dropping the feature.
